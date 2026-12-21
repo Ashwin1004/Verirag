@@ -1,0 +1,70 @@
+"""Application configuration loaded from environment variables and `.env`."""
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    """Centralized configuration for VeriRAG loaded from `.env`."""
+
+    model_config = SettingsConfigDict(
+        env_file=ROOT_DIR / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # Secrets / external service credentials
+    GROQ_API_KEY: str = Field(default="", repr=False)
+    PINECONE_API_KEY: str = Field(default="", repr=False)
+    PINECONE_INDEX: str = ""
+    TAVILY_API_KEY: str = Field(default="", repr=False)
+    COHERE_API_KEY: str = Field(default="", repr=False)
+    LANGFUSE_PUBLIC_KEY: str = Field(default="", repr=False)
+    LANGFUSE_SECRET_KEY: str = Field(default="", repr=False)
+    LANGFUSE_HOST: str = "https://cloud.langfuse.com"
+
+    # Models
+    PIPELINE_MODEL: str = "openai/gpt-oss-20b"
+    JUDGE_MODEL: str = "llama-3.3-70b-versatile"
+    EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
+
+    # Chunking & retrieval
+    CHUNK_SIZE: int = 600
+    CHUNK_OVERLAP: int = 100
+    TOP_K_RETRIEVE: int = 20
+    TOP_K_RERANK: int = 5
+    MAX_RETRIES: int = 2
+    PINECONE_NAMESPACE: str = "bge-small_c600_o100"
+    RERANKER_PROVIDER: Literal["cohere", "pinecone"] = "cohere"
+    COHERE_RERANK_MODEL: str = "rerank-v3.5"
+    PINECONE_RERANK_MODEL: str = "bge-reranker-v2-m3"
+    REMOVE_REFERENCES: bool = False
+
+    # Agent feature flags
+    ENABLE_REWRITE: bool = True
+    ENABLE_WEB: bool = True
+
+    # Local paths
+    CACHE_DIR: Path = ROOT_DIR / ".diskcache"
+    DATA_DIR: Path = ROOT_DIR / "data"
+    PROCESSED_DIR: Path = ROOT_DIR / "data" / "processed"
+
+    @field_validator("LANGFUSE_HOST", mode="before")
+    @classmethod
+    def _default_langfuse_host(cls, value: str | None) -> str:
+        """Fallback to Langfuse Cloud URL when host is blank."""
+        if not value or not str(value).strip():
+            return "https://cloud.langfuse.com"
+        return str(value).strip()
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached Settings instance."""
+    return Settings()

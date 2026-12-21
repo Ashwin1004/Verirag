@@ -1,0 +1,47 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Node / Frontend
+node_modules/
+
+# Data & processed artifacts
+data/processed/*
+!data/processed/.gitkeep
+data/documents/*.pdf
+
+# Evaluation temp files
+evals/results/*.tmp
+
+# Caches
+.cache/
+.diskcache/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+cache/
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
