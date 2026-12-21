@@ -339,7 +339,11 @@ def _call_groq_raw(
     )
     def _invoke() -> Any:
         entry_id = limiter.acquire(model, estimated_total)
-        resp = client.chat.completions.create(**kwargs)
+        try:
+            resp = client.chat.completions.create(**kwargs)
+        except Exception:
+            limiter.update_actual_tokens(model, entry_id, 0)
+            raise
         usage = getattr(resp, "usage", None)
         p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
         c_tok = int(getattr(usage, "completion_tokens", 0) or 0)

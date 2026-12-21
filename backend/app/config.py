@@ -38,9 +38,14 @@ class Settings(BaseSettings):
     JUDGE_MAX_COMPLETION_TOKENS: int = 512
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
 
-    # Groq rate limits
+    # Groq rate limits & pricing estimates (USD per 1M tokens)
     GROQ_TPM_LIMIT: int = 8000
     GROQ_RPD_LIMIT: int = 100
+    PIPELINE_INPUT_COST_PER_1M: float = 0.075
+    PIPELINE_OUTPUT_COST_PER_1M: float = 0.30
+    JUDGE_INPUT_COST_PER_1M: float = 0.20
+    JUDGE_OUTPUT_COST_PER_1M: float = 0.60
+    EVAL_DEDUP_THRESHOLD: float = 0.88
 
     # Chunking & retrieval
     CHUNK_SIZE: int = 600

@@ -26,7 +26,10 @@ data/processed/*
 !data/processed/.gitkeep
 data/documents/*.pdf
 
-# Evaluation temp files
+# Evaluation temp & draft/result JSON files (contain book excerpts)
+evals/review.csv
+evals/drafts_meta.json
+evals/results/*.json
 evals/results/*.tmp
 
 # Caches
