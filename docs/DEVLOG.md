@@ -23,6 +23,23 @@
   - Account returned 11 Groq model IDs: `allam-2-7b`, `canopylabs/orpheus-arabic-saudi`, `canopylabs/orpheus-v1-english`, `meta-llama/llama-prompt-guard-2-22m`, `meta-llama/llama-prompt-guard-2-86m`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `openai/gpt-oss-safeguard-20b`, `qwen/qwen3.8-27b`, `whisper-large-v3`, `whisper-large-v3-turbo`.
   - Updated `JUDGE_MODEL` in `backend/app/config.py` from `llama-3.3-70b-versatile` (not present on this account) to `qwen/qwen3.8-27b` (larger at 27B and a different model family from `openai/gpt-oss-20b`; `openai/gpt-oss-120b` is the larger same-family alternative).
   - Judge smoke test (`qwen/qwen3.8-27b`) passed strict JSON check (`verdict=0`, valid JSON) with `JUDGE_REASONING_EFFORT="none"` (disables thinking tokens), `JUDGE_MAX_COMPLETION_TOKENS=512`, `response_format={"type": "json_object"}`, `temperature=0`, plus `<think>...</think>` regex stripping fallback (and `reasoning_format="hidden"` when `JUDGE_REASONING_EFFORT != "none"`).
-  - Live Groq rate-limit headers for both `qwen/qwen3.8-27b` and `openai/gpt-oss-120b`: `x-ratelimit-limit-requests: 100` (100 RPD, `14m24s` per-request reset), `x-ratelimit-limit-tokens: 8000` (8,000 TPM). Note: 300 separate judge calls exceeds 100 RPD; Phase 3 eval runner will need disk caching, resumability, ~7–10s pacing for 8K TPM, and/or combined per-question judge calls or Developer tier.
+  - Live Groq rate-limit headers for both `qwen/qwen3.8-27b` and `openai/gpt-oss-120b`: `x-ratelimit-limit-requests: 100` (100 RPD, `14m24s` per-request reset), `x-ratelimit-limit-tokens: 8000` (8,000 TPM).
+
+## Rate limits
+Measured directly from Groq `x-ratelimit-*` HTTP response headers on this account:
+- **`openai/gpt-oss-20b` (`PIPELINE_MODEL`)**:
+  - Requests per day (RPD): `100` (`x-ratelimit-limit-requests: 100`, `14m24s` refill per request)
+  - Tokens per minute (TPM): `8,000` (`x-ratelimit-limit-tokens: 8000`)
+  - Requests per minute (RPM): not returned in response headers (Groq Free Tier docs list 10–30 RPM; `8,000 TPM` is the tighter per-minute bottleneck).
+- **`qwen/qwen3.8-27b` (`JUDGE_MODEL`)**:
+  - Requests per day (RPD): `100` (`x-ratelimit-limit-requests: 100`)
+  - Tokens per minute (TPM): `8,000` (`x-ratelimit-limit-tokens: 8000`)
+  - Requests per minute (RPM): not returned in response headers (Groq Free Tier docs list 10 RPM).
+- **`openai/gpt-oss-120b` (alternative larger model)**:
+  - Requests per day (RPD): `100` (`x-ratelimit-limit-requests: 100`)
+  - Tokens per minute (TPM): `8,000` (`x-ratelimit-limit-tokens: 8000`)
+  - Requests per minute (RPM): not returned in response headers.
+- **Evaluation impact**: Evaluation runs (generating drafts, running ~100 questions across multiple pipeline variants, and scoring ~300 judge metrics per variant) **will need a paid tier (Developer / Pay-As-You-Go) or heavy pacing** (disk caching, resumable runs, `concurrency=1`, ~7–10s delay per call, and combined/multi-day runs to stay within `100 RPD` and `8,000 TPM`).
+
 
 
