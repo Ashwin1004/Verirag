@@ -41,5 +41,21 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - Requests per minute (RPM): not returned in response headers.
 - **Evaluation impact**: Evaluation runs (generating drafts, running ~100 questions across multiple pipeline variants, and scoring ~300 judge metrics per variant) **will need a paid tier (Developer / Pay-As-You-Go) or heavy pacing** (disk caching, resumable runs, `concurrency=1`, ~7–10s delay per call, and combined/multi-day runs to stay within `100 RPD` and `8,000 TPM`).
 
+## Phase 1 — Ingestion Pipeline
+- **What was built**:
+  - **Parser** (`backend/ingestion/parse.py`): Page-by-page PyMuPDF (`pymupdf`) extractor with `doc_id`, `file_name`, `title` (ignoring generic `.pdf` metadata titles like `Prelims.pdf`), `page_number`, `page_label` (empty if PDF has no `/PageLabels`), and best-effort `chapter` metadata derived from PDF TOC entries (with heading regex fallback). Verifies extractable-text ratio before indexing (aborts if `> 10%` empty pages) and skips TOC-detected front matter and back matter while reporting exact dropped ranges.
+  - **Cleaner** (`backend/ingestion/clean.py`): Odd/even-page-aware repeating header/footer removal (both book-wide and per-chapter parity, catching alternating `14 ° Book Title` vs `Source Coding ° 15` headers), line-break hyphenation repair, standalone page-number removal, whitespace collapsing, and `REMOVE_REFERENCES = False` preserved so chapter-end references stay intact.
+  - **Chunker** (`backend/ingestion/chunk.py`): Recursive `tiktoken` (`cl100k_base`) token splitter bounded by `CHUNK_SIZE=600` and `CHUNK_OVERLAP=100`, deterministic `chunk_id`, strict document boundaries, plus `math_heavy` boolean flagging when non-alphabetic non-whitespace character ratio `>= 0.22`.
+  - **Embedder & Indexer** (`backend/app/retrieval/embeddings.py`, `backend/ingestion/index.py`, `backend/ingest.py`, `scripts/peek.py`): `fastembed` (`BAAI/bge-small-en-v1.5`, 384-d L2-normalized) using `passage_embed()` for chunks and `query_embed()` for queries; standard bring-your-own-vectors Pinecone serverless cosine index (`verirag`, AWS `us-east-1`, dim `384`, stops safely without deleting on dimension mismatch); idempotent batch upserts into namespace `bge-small_c600_o100` and JSONL export to `data/processed/chunks.jsonl`.
+- **What broke & how it was fixed**:
+  - `tiktoken.get_encoding("cl100k_base")` initially failed in the offline sandbox until its encoding file was cached locally.
+  - BPE leading-space tokenization (`" Sentence"` vs `"Sentence"`) caused a naive token-ID suffix/prefix overlap test to read 0 even when adjacent chunks shared 2 full sentences; switched the test to character-aligned suffix/prefix overlap measured in tokens.
+  - Splitting odd/even pages on small 4-page synthetic docs dropped parity group size to 2, below a `< 3` guard in header detection; lowered the minimum group size to 2 (still requiring `>= 2` matches).
+- **Verification**:
+  - `pytest`: 7/7 tests passed in `backend/tests/test_ingestion.py`.
+  - `python -m backend.ingest --path data/documents --chunk-size 600 --overlap 100`: `482/489` extractable pages (`7` empty, `1.43%`), dropped `1-26` (front matter) and `480-489` (back matter), `448` kept pages, `611` chunks (`154` `math_heavy`), `415.3` avg tokens, `611` vectors upserted to `verirag` (`dim=384`, `cosine`, `bge-small_c600_o100`) in `104.99s`.
+  - `scripts/peek.py` returned relevant textbook chunks from Chapters 1, 3, and 9 for entropy, Hamming code, and RSA queries.
+
+
 
 

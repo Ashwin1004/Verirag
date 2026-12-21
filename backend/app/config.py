@@ -41,14 +41,22 @@ class Settings(BaseSettings):
     # Chunking & retrieval
     CHUNK_SIZE: int = 600
     CHUNK_OVERLAP: int = 100
+    TIKTOKEN_ENCODING: str = "cl100k_base"
+    EMBEDDING_BATCH_SIZE: int = 64
     TOP_K_RETRIEVE: int = 20
     TOP_K_RERANK: int = 5
     MAX_RETRIES: int = 2
     PINECONE_NAMESPACE: str = "bge-small_c600_o100"
+    PINECONE_CLOUD: str = "aws"
+    PINECONE_REGION: str = "us-east-1"
+    PINECONE_UPSERT_BATCH_SIZE: int = 100
     RERANKER_PROVIDER: Literal["cohere", "pinecone"] = "cohere"
     COHERE_RERANK_MODEL: str = "rerank-v3.5"
     PINECONE_RERANK_MODEL: str = "bge-reranker-v2-m3"
     REMOVE_REFERENCES: bool = False
+    SKIP_FRONT_BACK_MATTER: bool = True
+    EMPTY_PAGE_MAX_RATIO: float = 0.10
+    MATH_HEAVY_SYMBOL_RATIO: float = 0.22
 
     # Agent feature flags
     ENABLE_REWRITE: bool = True
