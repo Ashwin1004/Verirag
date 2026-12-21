@@ -70,6 +70,17 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - `pytest`: 9/9 tests passed in `backend/tests/test_ingestion.py` (including a 20-random-chunk `page_start`/`page_end` verification test).
   - Re-ingested with `--reset` (`chunk_size=600`, `overlap=100`): `397` chunks, `583.0` avg tokens, `25` `math_heavy`, `0` `low_quality`, `13,026` dropped junk lines, `397` vectors in `verirag` (`bge-small_c600_o100`). Verified `peek.py` ranges (`pp.43-45` for entropy, `pp.417-418` for RSA).
 
+## Phase 2 — Baseline RAG (Control Group)
+- **What was built**:
+  - **Shared Groq LLM client** (`backend/app/llm.py`): `get_groq_client`, `complete_text`, and `complete_structured` (with 1 automatic Pydantic validation repair retry), `tenacity` exponential backoff honoring HTTP `retry-after`, `diskcache` keyed by `(model, messages, params)`, `<think>`/fence reasoning stripping, `RateLimiter` enforcing `GROQ_TPM_LIMIT=8000` (60s sliding window, cross-process disk-backed for CLI back-to-back calls, injectable clock/sleeper for unit tests) and `GROQ_RPD_LIMIT=100`, plus latency, prompt, completion, and `reasoning_tokens` capture.
+  - **Baseline pipeline** (`backend/app/baseline.py`): `answer(question)` embeds the query, retrieves top `TOP_K_RERANK=5` chunks from Pinecone without filtering `low_quality` or dropping chunks, prompts `PIPELINE_MODEL` (`openai/gpt-oss-20b` with `reasoning_effort="low"`, `max_completion_tokens=1024`), parses `[n]` citations with chapter title, page range (`p.X` / `pp.X-Y`), `(math-heavy)` and `(low-quality)` flags.
+  - **CLI & Tests** (`backend/app/cli.py`, `backend/tests/test_baseline.py`): Added `python -m backend.app.cli ask "<q>" --mode baseline` and unit tests for prompt building, citation parsing/formatting, fake-clock TPM/RPD limiting, disk cache hits, and structured repair retry.
+- **Verification**:
+  - `pytest`: 16/16 tests passed (`test_baseline.py` + `test_ingestion.py`).
+  - Ran 5 CLI questions back-to-back + cache repeat: TPM limiter waited cleanly twice (`48.86s` and `48.49s`) without 429 errors; repeated entropy query hit disk cache (`Cache: HIT`, `2.589s`).
+  - Observed baseline weaknesses: (1) bypassed `[n]` citation markers on Hamming bound and Playfair cipher, (2) injected ungrounded parametric knowledge on Playfair details, (3) answered `"The capital of France is Paris."` from parametric memory instead of refusing/routing when context lacked it, and (4) declined Kyber without a web-search fallback.
+
+
 
 
 

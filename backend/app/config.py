@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     JUDGE_MAX_COMPLETION_TOKENS: int = 512
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
 
+    # Groq rate limits
+    GROQ_TPM_LIMIT: int = 8000
+    GROQ_RPD_LIMIT: int = 100
+
     # Chunking & retrieval
     CHUNK_SIZE: int = 600
     CHUNK_OVERLAP: int = 100
