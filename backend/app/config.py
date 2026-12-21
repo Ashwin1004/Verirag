@@ -31,7 +31,11 @@ class Settings(BaseSettings):
 
     # Models
     PIPELINE_MODEL: str = "openai/gpt-oss-20b"
-    JUDGE_MODEL: str = "llama-3.3-70b-versatile"
+    PIPELINE_REASONING_EFFORT: Literal["low", "medium", "high"] = "low"
+    PIPELINE_MAX_COMPLETION_TOKENS: int = 1024
+    JUDGE_MODEL: str = "qwen/qwen3.8-27b"
+    JUDGE_REASONING_EFFORT: Literal["none", "default", "low", "medium", "high"] = "none"
+    JUDGE_MAX_COMPLETION_TOKENS: int = 512
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
 
     # Chunking & retrieval

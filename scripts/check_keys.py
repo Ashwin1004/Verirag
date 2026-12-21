@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sys
 from pathlib import Path
 
@@ -34,35 +36,115 @@ def _sanitize_error(err: Exception, settings: Settings) -> str:
     return msg.splitlines()[0][:180]
 
 
-def check_groq(settings: Settings) -> tuple[bool, str, dict[str, list[str]]]:
+def check_groq(settings: Settings) -> tuple[bool, str, list[str]]:
     """Run Groq model listing and a tiny chat completion."""
     if not settings.GROQ_API_KEY.strip():
-        return False, "GROQ_API_KEY is missing in .env", {"gpt-oss": [], "llama": []}
+        return False, "GROQ_API_KEY is missing in .env", []
 
     from groq import Groq
 
     client = Groq(api_key=settings.GROQ_API_KEY)
     models_resp = client.models.list()
     model_ids = sorted(m.id for m in models_resp.data if getattr(m, "id", None))
-    gpt_oss_models = [m for m in model_ids if "gpt-oss" in m.lower()]
-    llama_models = [m for m in model_ids if "llama" in m.lower()]
 
     chat_model = settings.PIPELINE_MODEL
     if model_ids and chat_model not in model_ids:
-        fallback = gpt_oss_models or llama_models or model_ids
-        chat_model = fallback[0]
+        preferred = [m for m in model_ids if "gpt-oss" in m.lower() or "llama" in m.lower()]
+        chat_model = (preferred or model_ids)[0]
 
-    resp = client.chat.completions.create(
-        model=chat_model,
-        messages=[{"role": "user", "content": "Reply with only OK."}],
-        max_tokens=8,
-        temperature=0,
-    )
+    kwargs: dict[str, object] = {
+        "model": chat_model,
+        "messages": [{"role": "user", "content": "Reply with: VeriRAG Groq check successful."}],
+        "max_completion_tokens": 512,
+        "temperature": 0,
+    }
+    if "gpt-oss" in chat_model.lower():
+        kwargs["reasoning_effort"] = settings.PIPELINE_REASONING_EFFORT
+
+    resp = client.chat.completions.create(**kwargs)
     reply = (resp.choices[0].message.content or "").strip()
+    if not reply:
+        return (
+            False,
+            f"Empty reply from '{chat_model}' (finish_reason={resp.choices[0].finish_reason})",
+            model_ids,
+        )
     return (
         True,
-        f"Chat OK via '{chat_model}' (reply='{reply[:20]}', {len(model_ids)} models listed)",
-        {"gpt-oss": gpt_oss_models, "llama": llama_models},
+        f"Chat OK via '{chat_model}' (reply='{reply[:40]}', {len(model_ids)} models listed)",
+        model_ids,
+    )
+
+
+def _strip_reasoning(text: str) -> str:
+    """Strip any <think>...</think> reasoning blocks and surrounding code fences."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def check_groq_judge(settings: Settings) -> tuple[bool, str, dict[str, str]]:
+    """Run a strict-JSON smoke test on JUDGE_MODEL and capture rate-limit headers."""
+    if not settings.GROQ_API_KEY.strip():
+        return False, "GROQ_API_KEY is missing in .env", {}
+
+    from groq import Groq
+
+    client = Groq(api_key=settings.GROQ_API_KEY)
+    kwargs: dict[str, object] = {
+        "model": settings.JUDGE_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are an evaluation judge. Respond ONLY with a valid JSON object "
+                    'matching {"verdict": <0 or 1>, "reason": "<one short sentence>"}.'
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Question: What is the capital of France?\n"
+                    "Reference Answer: Paris.\n"
+                    "Candidate Answer: Lyon.\n"
+                    "Output verdict 1 if correct, 0 if incorrect."
+                ),
+            },
+        ],
+        "max_completion_tokens": settings.JUDGE_MAX_COMPLETION_TOKENS,
+        "temperature": 0,
+        "reasoning_effort": settings.JUDGE_REASONING_EFFORT,
+        "response_format": {"type": "json_object"},
+    }
+    if settings.JUDGE_REASONING_EFFORT != "none":
+        kwargs["reasoning_format"] = "hidden"
+
+    raw = client.chat.completions.with_raw_response.create(**kwargs)
+    headers = {
+        k.lower(): v
+        for k, v in raw.headers.items()
+        if k.lower().startswith("x-ratelimit-")
+    }
+    completion = raw.parse()
+    raw_content = completion.choices[0].message.content or ""
+    cleaned = _strip_reasoning(raw_content)
+    if not cleaned:
+        return (
+            False,
+            f"Empty reply from '{settings.JUDGE_MODEL}' (finish_reason={completion.choices[0].finish_reason})",
+            headers,
+        )
+
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict) or "verdict" not in parsed or "reason" not in parsed:
+        return False, f"Unexpected JSON keys from '{settings.JUDGE_MODEL}': {cleaned[:80]}", headers
+
+    return (
+        True,
+        f"JSON OK via '{settings.JUDGE_MODEL}' (verdict={parsed['verdict']}, reason='{str(parsed['reason'])[:50]}')",
+        headers,
     )
 
 
@@ -144,13 +226,20 @@ def main() -> int:
     settings = get_settings()
 
     results: list[tuple[str, bool, str]] = []
-    groq_models: dict[str, list[str]] = {"gpt-oss": [], "llama": []}
+    groq_models: list[str] = []
+    judge_headers: dict[str, str] = {}
 
     try:
         ok, reason, groq_models = check_groq(settings)
-        results.append(("Groq", ok, reason))
+        results.append(("Groq (Pipeline)", ok, reason))
     except Exception as exc:
-        results.append(("Groq", False, _sanitize_error(exc, settings)))
+        results.append(("Groq (Pipeline)", False, _sanitize_error(exc, settings)))
+
+    try:
+        ok, reason, judge_headers = check_groq_judge(settings)
+        results.append(("Groq (Judge)", ok, reason))
+    except Exception as exc:
+        results.append(("Groq (Judge)", False, _sanitize_error(exc, settings)))
 
     checks = [
         ("Pinecone", check_pinecone),
@@ -179,10 +268,15 @@ def main() -> int:
 
     console.print(table)
 
-    if groq_models["gpt-oss"] or groq_models["llama"]:
-        console.print("\n[bold]Available Groq Model IDs:[/bold]")
-        console.print(f"  gpt-oss: {groq_models['gpt-oss'] or ['(none found)']}")
-        console.print(f"  llama:   {groq_models['llama'] or ['(none found)']}")
+    if judge_headers:
+        console.print(f"\n[bold]Rate-Limit Headers for {settings.JUDGE_MODEL}:[/bold]")
+        for k in sorted(judge_headers):
+            console.print(f"  {k}: {judge_headers[k]}")
+
+    if groq_models:
+        console.print(f"\n[bold]All Available Groq Model IDs ({len(groq_models)}):[/bold]")
+        for model_id in groq_models:
+            console.print(f"  - {model_id}")
 
     return 0 if all_passed else 1
 
