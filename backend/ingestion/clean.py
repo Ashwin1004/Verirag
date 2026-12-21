@@ -1,11 +1,15 @@
-"""Text cleaning utilities for extracted PDF pages (odd/even header/footer aware)."""
+"""Text cleaning utilities for extracted PDF pages (odd/even headers and junk filtering)."""
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 
 from backend.ingestion.parse import ParsedPage
+
+logger = logging.getLogger(__name__)
 
 _HYPHEN_BREAK_RE = re.compile(r"([A-Za-z])-\s*\n\s*([A-Za-z])")
 _PAGE_NUMBER_LINE_RE = re.compile(
@@ -17,6 +21,22 @@ _REFERENCES_HEADER_RE = re.compile(
 )
 _MULTI_SPACE_RE = re.compile(r"[ \t\f\v]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_EQUATION_NUM_RE = re.compile(r"^\(\d+(?:\.\d+)*\)$")
+_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_MATH_HINT_RE = re.compile(
+    r"[=<>≤≥±×÷]|\b(?:log|ln|exp|sin|cos|mod|GF|LCM|Pr|lim|sum|min|max)\b",
+    re.IGNORECASE,
+)
+_GARBAGE_PUNCT_RE = re.compile(r"[!\"#$%&'*\\@^_`~|]")
+
+
+@dataclass(slots=True)
+class CleanStats:
+    """Line-level cleaning statistics collected across all pages."""
+
+    dropped_junk_lines: int = 0
+    sample_dropped_lines: list[str] | None = None
+    sample_kept_eq_lines: list[str] | None = None
 
 
 def _normalize_edge_line(line: str) -> str:
@@ -52,8 +72,63 @@ def _detect_repeating_edge_lines(
     return repeating_headers, repeating_footers
 
 
-def _strip_edge_lines(text: str, headers: set[str], footers: set[str]) -> str:
-    """Remove detected repeating header/footer lines and standalone page numbers."""
+def is_junk_line(line: str) -> bool:
+    """Return True if `line` is font-garbled symbol noise rather than prose or equation."""
+    s = line.strip()
+    if not s:
+        return False
+    if _EQUATION_NUM_RE.match(s):
+        return False
+
+    non_ws = [c for c in s if not c.isspace()]
+    if not non_ws:
+        return False
+    if len(non_ws) == 1 and not non_ws[0].isalnum():
+        return True
+
+    ascii_alpha = sum(c.isascii() and c.isalpha() for c in non_ws)
+    sym = sum(not c.isalnum() for c in non_ws)
+    words = _WORD_RE.findall(s)
+    has_eq = ("=" in s and len(s) >= 3) or bool(_MATH_HINT_RE.search(s))
+
+    if ascii_alpha == 0 and not has_eq:
+        return True
+
+    garbage_punct = len(_GARBAGE_PUNCT_RE.findall(s))
+    if garbage_punct >= 3 and len(words) < 4:
+        return True
+
+    if len(s) <= 45 and (sym / len(non_ws)) >= 0.45 and not has_eq and len(words) < 2:
+        return True
+
+    if (
+        len(non_ws) >= 4
+        and (ascii_alpha / len(non_ws)) < 0.25
+        and len(words) < 2
+        and not ("=" in s and len(words) >= 1)
+    ):
+        return True
+
+    if (sym / len(non_ws)) >= 0.45 and not any(len(w) >= 3 for w in words) and not has_eq:
+        return True
+
+    return False
+
+
+def _is_equation_like(line: str) -> bool:
+    """Return True if a kept line looks like an equation or equation number."""
+    s = line.strip()
+    return bool(_EQUATION_NUM_RE.match(s) or ("=" in s and len(s) >= 3))
+
+
+def _strip_edge_lines(
+    text: str,
+    headers: set[str],
+    footers: set[str],
+    dropped_collector: list[str] | None = None,
+    kept_eq_collector: list[str] | None = None,
+) -> tuple[str, int]:
+    """Remove repeating headers/footers, standalone page numbers, and junk symbol lines."""
     lines = text.splitlines()
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -66,12 +141,21 @@ def _strip_edge_lines(text: str, headers: set[str], footers: set[str]) -> str:
         lines.pop()
 
     cleaned_lines: list[str] = []
+    dropped_count = 0
     for line in lines:
         if _PAGE_NUMBER_LINE_RE.match(line):
             continue
-        cleaned_lines.append(_MULTI_SPACE_RE.sub(" ", line).strip())
+        collapsed = _MULTI_SPACE_RE.sub(" ", line).strip()
+        if is_junk_line(collapsed):
+            dropped_count += 1
+            if dropped_collector is not None and collapsed:
+                dropped_collector.append(collapsed)
+            continue
+        if kept_eq_collector is not None and collapsed and _is_equation_like(collapsed):
+            kept_eq_collector.append(collapsed)
+        cleaned_lines.append(collapsed)
 
-    return "\n".join(cleaned_lines)
+    return "\n".join(cleaned_lines), dropped_count
 
 
 def clean_page_text(
@@ -81,19 +165,45 @@ def clean_page_text(
     remove_references: bool = False,
 ) -> str:
     """Clean a single page's extracted text while preserving paragraph breaks."""
+    cleaned, _ = _clean_page_text_with_stats(
+        text,
+        headers=headers,
+        footers=footers,
+        remove_references=remove_references,
+    )
+    return cleaned
+
+
+def _clean_page_text_with_stats(
+    text: str,
+    headers: set[str] | None = None,
+    footers: set[str] | None = None,
+    remove_references: bool = False,
+    dropped_collector: list[str] | None = None,
+    kept_eq_collector: list[str] | None = None,
+) -> tuple[str, int]:
+    """Clean a single page and return (cleaned_text, dropped_junk_lines)."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    text = _strip_edge_lines(text, headers or set(), footers or set())
+    text, dropped = _strip_edge_lines(
+        text,
+        headers or set(),
+        footers or set(),
+        dropped_collector=dropped_collector,
+        kept_eq_collector=kept_eq_collector,
+    )
     text = _HYPHEN_BREAK_RE.sub(r"\1\2", text)
     if remove_references:
         match = _REFERENCES_HEADER_RE.search(text)
         if match:
             text = text[: match.start()]
     text = _MULTI_NEWLINE_RE.sub("\n\n", text)
-    return text.strip()
+    return text.strip(), dropped
 
 
 def clean_document_pages(
-    pages: list[ParsedPage], remove_references: bool = False
+    pages: list[ParsedPage],
+    remove_references: bool = False,
+    stats_out: CleanStats | None = None,
 ) -> list[ParsedPage]:
     """Clean extracted pages per document with separate odd/even header & footer detection."""
     grouped: dict[str, list[ParsedPage]] = defaultdict(list)
@@ -104,10 +214,13 @@ def clean_document_pages(
         grouped[page.doc_id].append(page)
 
     cleaned_pages: list[ParsedPage] = []
+    total_dropped = 0
+    dropped_samples: list[str] = []
+    kept_eq_samples: list[str] = []
+
     for doc_id in doc_order:
         doc_pages = grouped[doc_id]
 
-        # Detect book-wide repeating headers/footers separately for odd and even pages.
         doc_headers_by_parity: dict[int, set[str]] = {}
         doc_footers_by_parity: dict[int, set[str]] = {}
         for parity in (0, 1):
@@ -116,7 +229,6 @@ def clean_document_pages(
             doc_headers_by_parity[parity] = h
             doc_footers_by_parity[parity] = f
 
-        # Also detect chapter-specific odd/even running headers/footers.
         chapter_groups: dict[tuple[str, int], list[ParsedPage]] = defaultdict(list)
         for p in doc_pages:
             if p.chapter:
@@ -135,12 +247,15 @@ def clean_document_pages(
                 headers.update(ch_h)
                 footers.update(ch_f)
 
-            cleaned_text = clean_page_text(
+            cleaned_text, page_dropped = _clean_page_text_with_stats(
                 page.text,
                 headers=headers,
                 footers=footers,
                 remove_references=remove_references,
+                dropped_collector=dropped_samples if len(dropped_samples) < 25 else None,
+                kept_eq_collector=kept_eq_samples if len(kept_eq_samples) < 25 else None,
             )
+            total_dropped += page_dropped
             if not cleaned_text:
                 continue
             cleaned_pages.append(
@@ -154,5 +269,11 @@ def clean_document_pages(
                     page_label=page.page_label,
                 )
             )
+
+    logger.info("Cleaner dropped %d junk lines across %d pages.", total_dropped, len(pages))
+    if stats_out is not None:
+        stats_out.dropped_junk_lines = total_dropped
+        stats_out.sample_dropped_lines = dropped_samples
+        stats_out.sample_kept_eq_lines = kept_eq_samples
 
     return cleaned_pages

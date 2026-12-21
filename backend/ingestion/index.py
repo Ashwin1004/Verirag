@@ -99,9 +99,13 @@ def upsert_chunks(
                     "title": chunk.title,
                     "chapter": chunk.chapter,
                     "page_number": chunk.page_number,
+                    "page_start": chunk.page_start,
+                    "page_end": chunk.page_end,
                     "page_label": chunk.page_label,
                     "token_count": chunk.token_count,
+                    "junk_ratio": chunk.junk_ratio,
                     "math_heavy": chunk.math_heavy,
+                    "low_quality": chunk.low_quality,
                     "text": chunk.text,
                 },
             }
@@ -125,10 +129,14 @@ def write_chunks_jsonl(chunks: list[Chunk], output_path: Path) -> None:
                 "title": chunk.title,
                 "chapter": chunk.chapter,
                 "page_number": chunk.page_number,
+                "page_start": chunk.page_start,
+                "page_end": chunk.page_end,
                 "page_label": chunk.page_label,
                 "chunk_index": chunk.chunk_index,
                 "token_count": chunk.token_count,
+                "junk_ratio": chunk.junk_ratio,
                 "math_heavy": chunk.math_heavy,
+                "low_quality": chunk.low_quality,
                 "text": chunk.text,
             }
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")

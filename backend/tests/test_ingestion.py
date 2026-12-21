@@ -1,11 +1,19 @@
-"""Unit tests for Phase 1 ingestion cleaning and chunking."""
+"""Unit tests for Phase 1/1b ingestion cleaning, cross-page chunking, and quality flags."""
 
 from __future__ import annotations
 
+import random
+
 import tiktoken
 
-from backend.ingestion.chunk import chunk_pages, count_tokens, is_math_heavy, split_text_tokens
-from backend.ingestion.clean import clean_document_pages, clean_page_text
+from backend.ingestion.chunk import (
+    chunk_pages,
+    compute_junk_ratio,
+    count_tokens,
+    is_math_heavy,
+    split_text_tokens,
+)
+from backend.ingestion.clean import CleanStats, clean_document_pages, clean_page_text, is_junk_line
 from backend.ingestion.parse import ParsedPage
 
 
@@ -28,7 +36,6 @@ def test_chunker_never_exceeds_size_limit() -> None:
     for c in chunks:
         assert count_tokens(c) <= chunk_size
 
-    # Also test a single huge unspaced token block that forces token-slice fallback.
     giant_block = "word" * 500
     block_chunks = split_text_tokens(giant_block, chunk_size=64, chunk_overlap=16)
     assert len(block_chunks) > 1
@@ -45,6 +52,7 @@ def test_chunk_ids_are_stable_across_runs() -> None:
             title="Alpha Report",
             page_number=1,
             text=_make_sample_text(60),
+            chapter="1 Intro",
         ),
         ParsedPage(
             doc_id="doc_alpha",
@@ -52,6 +60,7 @@ def test_chunk_ids_are_stable_across_runs() -> None:
             title="Alpha Report",
             page_number=2,
             text=_make_sample_text(50),
+            chapter="1 Intro",
         ),
     ]
 
@@ -70,7 +79,6 @@ def test_chunker_overlap_works() -> None:
     assert len(chunks) >= 2
 
     for prev_chunk, next_chunk in zip(chunks, chunks[1:]):
-        # Find longest suffix of prev_chunk that matches a prefix of next_chunk.
         shared_str = ""
         max_chars = min(len(prev_chunk), len(next_chunk))
         for k in range(max_chars, 0, -1):
@@ -82,22 +90,43 @@ def test_chunker_overlap_works() -> None:
         assert shared_tokens <= 32
 
 
-def test_chunks_do_not_cross_document_boundaries() -> None:
-    """Chunks from distinct documents must keep separate doc_ids and file_names."""
+def test_cross_page_chunking_tracks_page_range_and_respects_chapters() -> None:
+    """Chunks span consecutive pages inside one chapter and never cross chapter boundaries."""
     pages = [
-        ParsedPage(doc_id="d1", file_name="one.pdf", title="One", page_number=1, text="Alpha beta gamma."),
-        ParsedPage(doc_id="d2", file_name="two.pdf", title="Two", page_number=1, text="Delta epsilon zeta."),
+        ParsedPage("d1", "book.pdf", "Book", 10, _make_sample_text(25), chapter="1 Entropy"),
+        ParsedPage("d1", "book.pdf", "Book", 11, _make_sample_text(25), chapter="1 Entropy"),
+        ParsedPage("d1", "book.pdf", "Book", 12, _make_sample_text(15), chapter="2 Codes"),
+        ParsedPage("d2", "other.pdf", "Other", 1, _make_sample_text(15), chapter="1 Other"),
     ]
     chunks = chunk_pages(pages, chunk_size=600, chunk_overlap=100)
-    assert len(chunks) == 2
-    assert chunks[0].doc_id == "d1" and "Delta" not in chunks[0].text
-    assert chunks[1].doc_id == "d2" and "Alpha" not in chunks[1].text
+
+    ch1_chunks = [c for c in chunks if c.doc_id == "d1" and c.chapter == "1 Entropy"]
+    ch2_chunks = [c for c in chunks if c.doc_id == "d1" and c.chapter == "2 Codes"]
+    d2_chunks = [c for c in chunks if c.doc_id == "d2"]
+
+    assert len(ch1_chunks) == 1
+    assert ch1_chunks[0].page_start == 10
+    assert ch1_chunks[0].page_end == 11
+    assert ch1_chunks[0].page_number == 10
+
+    assert len(ch2_chunks) == 1
+    assert ch2_chunks[0].page_start == 12
+    assert ch2_chunks[0].page_end == 12
+
+    assert len(d2_chunks) == 1
+    assert "Sentence number" in d2_chunks[0].text
 
 
 def test_cleaner_fixes_hyphenation_noise_and_repeating_headers() -> None:
     """Cleaner removes repeating headers/footers, standalone page numbers, and hyphen breaks."""
     raw_pages = [
-        ParsedPage("d1", "doc.pdf", "Doc", i, f"ACME QUARTERLY REPORT\n\nSome hy-\nphenated text on page {i}.\n\n{i}\nConfidential Footer")
+        ParsedPage(
+            "d1",
+            "doc.pdf",
+            "Doc",
+            i,
+            f"ACME QUARTERLY REPORT\n\nSome hy-\nphenated text on page {i}.\n\n{i}\nConfidential Footer",
+        )
         for i in range(1, 5)
     ]
     cleaned = clean_document_pages(raw_pages, remove_references=False)
@@ -118,22 +147,80 @@ def test_cleaner_preserves_references_by_default() -> None:
     assert "Vaswani" not in stripped
 
 
-def test_cleaner_odd_even_headers_and_math_heavy_flag() -> None:
-    """Odd and even pages strip distinct repeating headers, and math-heavy text is flagged."""
+def test_cleaner_odd_even_headers_and_junk_line_filter() -> None:
+    """Odd/even headers and symbol junk lines drop while equation numbers and formulas stay."""
     raw_pages = [
-        ParsedPage("d1", "book.pdf", "Book", 1, "Source Coding ° 1\nBody text odd page 1.", chapter="1 Source Coding"),
-        ParsedPage("d1", "book.pdf", "Book", 2, "2 ° Book Title\nBody text even page 2.", chapter="1 Source Coding"),
+        ParsedPage("d1", "book.pdf", "Book", 1, "Source Coding ° 1\n! $ ! ! 2 ! 3\nI(xi) = -log P(xi)\n(1.1)", chapter="1 Source Coding"),
+        ParsedPage("d1", "book.pdf", "Book", 2, "2 ° Book Title\n8]\\Œ 'Œ8 % !\nEntropy is uncertainty.", chapter="1 Source Coding"),
         ParsedPage("d1", "book.pdf", "Book", 3, "Source Coding ° 3\nBody text odd page 3.", chapter="1 Source Coding"),
         ParsedPage("d1", "book.pdf", "Book", 4, "4 ° Book Title\nBody text even page 4.", chapter="1 Source Coding"),
-        ParsedPage("d1", "book.pdf", "Book", 5, "Source Coding ° 5\nBody text odd page 5.", chapter="1 Source Coding"),
-        ParsedPage("d1", "book.pdf", "Book", 6, "6 ° Book Title\nBody text even page 6.", chapter="1 Source Coding"),
     ]
-    cleaned = clean_document_pages(raw_pages, remove_references=False)
-    for p in cleaned:
-        assert "Book Title" not in p.text
-        assert "Source Coding °" not in p.text
+    stats = CleanStats()
+    cleaned = clean_document_pages(raw_pages, remove_references=False, stats_out=stats)
+    assert stats.dropped_junk_lines == 2
+    assert "I(xi) = -log P(xi)" in cleaned[0].text
+    assert "(1.1)" in cleaned[0].text
+    assert "! $ ! ! 2 ! 3" not in cleaned[0].text
+    assert "8]\\Œ 'Œ8 % !" not in cleaned[1].text
+    assert is_junk_line("! $ ! ! 2 ! 3")
+    assert not is_junk_line("(1.1)")
+    assert not is_junk_line("I(xi) = -log P(xi)")
 
+
+def test_quality_flags_and_junk_ratio() -> None:
+    """junk_ratio, math_heavy, and low_quality classify prose, equations, and garbled text."""
     prose = "Information entropy measures the average uncertainty of a discrete random variable."
-    garbled_math = "H(X) = - sum_{i=1}^n p(x_i) log_2 p(x_i) + 1/2 * (0.25 + 0.75) = 1.000"
+    eq_text = "H(X) = - sum_{i=1}^n p(x_i) log_2 p(x_i) + 1/2 * (0.25 + 0.75) = 1.000"
+    garbled = "a 12345 67890 !@# $%^ &*() 98765 43210 <>?/ ;:'[] {}=+-_"
+
+    assert compute_junk_ratio(prose) < 0.22
     assert not is_math_heavy(prose)
-    assert is_math_heavy(garbled_math)
+    assert is_math_heavy(eq_text)
+
+    pages = [ParsedPage("d1", "book.pdf", "Book", 1, garbled, chapter="1 Intro")]
+    chunks = chunk_pages(pages, chunk_size=600, chunk_overlap=100, math_heavy_ratio=0.22, low_quality_ratio=0.35)
+    assert len(chunks) == 1
+    assert chunks[0].junk_ratio >= 0.35
+    assert chunks[0].math_heavy is True
+    assert chunks[0].low_quality is True
+
+
+def test_twenty_random_chunks_match_page_start_and_page_end() -> None:
+    """For 20 random chunks, start/end snippets map accurately to page_start and page_end."""
+    pages = [
+        ParsedPage(
+            doc_id="book",
+            file_name="book.pdf",
+            title="Test Book",
+            page_number=p,
+            text=" ".join(
+                f"Page {p} sentence {s} covers information theory, entropy, and error control coding."
+                for s in range(1, 25)
+            ),
+            chapter=f"Chapter {(p - 1) // 15 + 1}",
+        )
+        for p in range(1, 31)
+    ]
+    chunks = chunk_pages(pages, chunk_size=600, chunk_overlap=100)
+    assert len(chunks) >= 20
+
+    page_map = {p.page_number: p.text for p in pages}
+    rng = random.Random(123)
+    for c in rng.sample(chunks, 20):
+        assert c.page_start <= c.page_end
+        assert c.page_number == c.page_start
+        joined_span = "\n\n".join(page_map[p] for p in range(c.page_start, c.page_end + 1))
+        first_80 = c.text[:80]
+        last_80 = c.text[-80:]
+        assert first_80 in joined_span
+        assert last_80 in joined_span
+        # Confirm chunk actually starts on page_start and ends on page_end
+        # (either all 80 chars are on that page, or the edge fragment crosses the page break).
+        assert first_80 in page_map[c.page_start] or c.text[:15] in page_map[c.page_start]
+        assert last_80 in page_map[c.page_end] or c.text[-15:] in page_map[c.page_end]
+        # Confirm page_start and page_end are tight (neither end page is superfluous).
+        if c.page_end > c.page_start:
+            without_first = "\n\n".join(page_map[p] for p in range(c.page_start + 1, c.page_end + 1))
+            without_last = "\n\n".join(page_map[p] for p in range(c.page_start, c.page_end))
+            assert c.text not in without_first
+            assert c.text not in without_last

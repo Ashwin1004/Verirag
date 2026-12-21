@@ -56,6 +56,21 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - `python -m backend.ingest --path data/documents --chunk-size 600 --overlap 100`: `482/489` extractable pages (`7` empty, `1.43%`), dropped `1-26` (front matter) and `480-489` (back matter), `448` kept pages, `611` chunks (`154` `math_heavy`), `415.3` avg tokens, `611` vectors upserted to `verirag` (`dim=384`, `cosine`, `bge-small_c600_o100`) in `104.99s`.
   - `scripts/peek.py` returned relevant textbook chunks from Chapters 1, 3, and 9 for entropy, Hamming code, and RSA queries.
 
+## Phase 1b — Extraction Quality Fixes & Cross-Page Chunking
+- **Font / extractor investigation**:
+  - Compared `pymupdf` vs `pymupdf4llm` on pages `39`, `201`, and `405`.
+  - Root cause of symbol noise (`! $ ! ! 2 ! 3`, `8]\Œ 'Œ8 % !`) and missing phrases: the PDF embeds subsetted `GenericXX-Regular` fonts (`Generic46-Regular` through `Generic63-Regular`) without standard ToUnicode CMap mappings.
+  - `pymupdf4llm` produced the same garbled glyphs, introduced a 10x duplicated text bug around equation `(1.1)` on page 39, and ran ~10x slower (~13s for 3 pages). Kept `pymupdf` as the extractor.
+- **What was built**:
+  - **Junk-line filter** (`backend/ingestion/clean.py`): Drops isolated symbol/control fragments and lines dominated by PDF font-garbage punctuation (`! $ % & \ @ ^` etc.) or tiny ASCII letter share while explicitly preserving equation numbers like `(1.1)` and legitimate equation lines (`=`, `log`, `GF(`, `mod`). Dropped `13,026` junk lines across 448 pages.
+  - **Cross-page chapter chunking & exact char-offset page mapping** (`backend/ingestion/chunk.py`): Joins the final cleaned pages per `(doc_id, chapter)` unit (never crossing chapters), records each page's exact `(char_start, char_end)` boundaries in the continuous chapter string, packs sentence/line-level spans up to `CHUNK_SIZE=600` with `CHUNK_OVERLAP=100` without mutating or snowballing segment page spans, and derives `page_start`/`page_end` (`page_number = page_start`) directly from each chunk's character offsets.
+  - **What broke & how it was fixed**: Initial segment-merging implementation mutated `segments[idx]` with `tail_text` and took `min(page_start)` across iterations, causing `page_start` to snowball across 4–7 pages (`pp.40-44`, `pp.412-418`) even though the chunk text only spanned 1–2 pages. Replaced with exact character-offset spans against the final cleaned chapter text.
+  - **Quality metrics** (`backend/ingestion/chunk.py`, `backend/app/config.py`): Added `junk_ratio` (non-alphabetic non-whitespace share after cleaning) and `low_quality` (`junk_ratio >= 0.35`, `LOW_QUALITY_JUNK_RATIO`) while keeping `math_heavy` (`>= 0.22`).
+- **Verification**:
+  - `pytest`: 9/9 tests passed in `backend/tests/test_ingestion.py` (including a 20-random-chunk `page_start`/`page_end` verification test).
+  - Re-ingested with `--reset` (`chunk_size=600`, `overlap=100`): `397` chunks, `583.0` avg tokens, `25` `math_heavy`, `0` `low_quality`, `13,026` dropped junk lines, `397` vectors in `verirag` (`bge-small_c600_o100`). Verified `peek.py` ranges (`pp.43-45` for entropy, `pp.417-418` for RSA).
+
+
 
 
 

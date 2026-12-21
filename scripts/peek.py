@@ -47,16 +47,24 @@ def peek(question: str, top_k: int = 3, namespace: str | None = None) -> int:
         meta = getattr(match, "metadata", {}) or {}
         score = getattr(match, "score", 0.0)
         file_name = meta.get("file_name", "unknown")
-        page = meta.get("page_number", "?")
+        p_start = meta.get("page_start", meta.get("page_number", "?"))
+        p_end = meta.get("page_end", p_start)
+        page_str = f"p.{p_start}" if p_start == p_end else f"pp.{p_start}-{p_end}"
         chapter = meta.get("chapter", "")
-        math_flag = " | math_heavy" if meta.get("math_heavy") else ""
-        ch_part = f" | {chapter}" if chapter else ""
+        flags = []
+        if meta.get("math_heavy"):
+            flags.append("math_heavy")
+        if meta.get("low_quality"):
+            flags.append("low_quality")
+        flag_str = f" | {','.join(flags)}" if flags else ""
+        ch_part = f"{chapter} | " if chapter else ""
         text = str(meta.get("text", "")).strip()
         preview = text[:600] + ("..." if len(text) > 600 else "")
         console.print(
             Panel(
                 preview,
-                title=f"#{rank} | {file_name} (p.{page}{ch_part}) | score={score:.4f}{math_flag}",
+                title=f"#{rank} | {ch_part}{page_str} | score={score:.4f}{flag_str}",
+                subtitle=str(file_name),
                 border_style="blue",
             )
         )

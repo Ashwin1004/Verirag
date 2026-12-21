@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     SKIP_FRONT_BACK_MATTER: bool = True
     EMPTY_PAGE_MAX_RATIO: float = 0.10
     MATH_HEAVY_SYMBOL_RATIO: float = 0.22
+    LOW_QUALITY_JUNK_RATIO: float = 0.35
 
     # Agent feature flags
     ENABLE_REWRITE: bool = True

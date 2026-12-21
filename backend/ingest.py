@@ -13,7 +13,7 @@ from rich.table import Table
 from backend.app.config import ROOT_DIR, get_settings
 from backend.app.retrieval.embeddings import embed_documents, get_embedding_dimension
 from backend.ingestion.chunk import chunk_pages
-from backend.ingestion.clean import clean_document_pages
+from backend.ingestion.clean import CleanStats, clean_document_pages
 from backend.ingestion.index import (
     clear_namespace,
     ensure_pinecone_index,
@@ -85,8 +85,12 @@ def run_ingestion(
         for rng in parse_stats.dropped_ranges:
             console.print(f"  - {rng}")
 
+    clean_stats = CleanStats()
     cleaned_pages = clean_document_pages(
-        pages, remove_references=settings.REMOVE_REFERENCES
+        pages, remove_references=settings.REMOVE_REFERENCES, stats_out=clean_stats
+    )
+    console.print(
+        f"[cyan]Junk-line filter:[/cyan] dropped {clean_stats.dropped_junk_lines} lines"
     )
     chunks = chunk_pages(
         cleaned_pages,
@@ -94,11 +98,13 @@ def run_ingestion(
         chunk_overlap=overlap,
         encoding_name=settings.TIKTOKEN_ENCODING,
         math_heavy_ratio=settings.MATH_HEAVY_SYMBOL_RATIO,
+        low_quality_ratio=settings.LOW_QUALITY_JUNK_RATIO,
     )
     if not chunks:
         raise RuntimeError("No chunks were produced from the parsed documents.")
 
     math_heavy_count = sum(1 for c in chunks if c.math_heavy)
+    low_quality_count = sum(1 for c in chunks if c.low_quality)
 
     embeddings = embed_documents(
         [c.text for c in chunks],
@@ -139,8 +145,10 @@ def run_ingestion(
         "kept_pages": len(cleaned_pages),
         "skipped_empty_pages": parse_stats.skipped_empty_pages,
         "dropped_ranges": "; ".join(parse_stats.dropped_ranges) or "none",
+        "dropped_junk_lines": clean_stats.dropped_junk_lines,
         "chunks": len(chunks),
         "math_heavy_chunks": math_heavy_count,
+        "low_quality_chunks": low_quality_count,
         "upserted": upserted,
         "avg_chunk_tokens": round(avg_tokens, 1),
         "pinecone_index": f"{settings.PINECONE_INDEX} (dim={dim}, metric=cosine)",
