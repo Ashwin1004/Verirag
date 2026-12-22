@@ -144,7 +144,7 @@ def import_review_csv(
     if meta_json_path.exists():
         meta_map = json.loads(meta_json_path.read_text(encoding="utf-8"))
 
-    with review_csv_path.open("r", encoding="utf-8", newline="") as fh:
+    with review_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
         rows = list(csv.DictReader(fh))
 
     if not rows:
@@ -229,7 +229,7 @@ def load_eval_dataset(
             if meta_json_path.exists()
             else {}
         )
-        with review_csv_path.open("r", encoding="utf-8", newline="") as fh:
+        with review_csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
             for row in csv.DictReader(fh):
                 row_id = (row.get("id") or "").strip()
                 extra = meta_map.get(row_id, {})

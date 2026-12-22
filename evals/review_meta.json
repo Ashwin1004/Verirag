@@ -1,0 +1,74 @@
+{
+  "spot_check_total": 25,
+  "spot_check_ok": 23,
+  "auto_triage_proposed_ok": 25,
+  "book_checked": 15,
+  "book_ok": 13,
+  "book_bad": 2,
+  "book_first_spot_check_ok_rate": "13/15",
+  "book_first_spot_check_ok_fraction": 0.8667,
+  "unanswerable_checked": 10,
+  "unanswerable_ok": 10,
+  "found_bad_after_confirm": [
+    "book_059",
+    "book_019"
+  ],
+  "found_bad_reasons": {
+    "book_059": "book text says 'like' but means 'unlike'; reference answer contradicts the literal evidence",
+    "book_019": "reference answer does not answer the question asked; evidence depends on garbled equation 3.33"
+  },
+  "bad_rejected_ids": [
+    "book_059",
+    "book_019"
+  ],
+  "timestamp": "2026-12-21T17:38:59.316549",
+  "final_dataset_counts": {
+    "book": 20,
+    "web": 10,
+    "unanswerable": 10,
+    "total": 40,
+    "dev": 12,
+    "test": 28
+  },
+  "second_spot_check_first_pass": {
+    "checked": 12,
+    "ok": 5,
+    "bad": 7,
+    "bad_ids": [
+      "book_013",
+      "book_014",
+      "book_045",
+      "book_053",
+      "book_056",
+      "book_058",
+      "book_062"
+    ],
+    "timestamp": "2026-12-22T10:03:54.389421"
+  },
+  "second_spot_check_reversals": {
+    "restored_ids": [
+      "book_013",
+      "book_058"
+    ],
+    "reasons": {
+      "book_058": "human reviewed twice: first marked bad by mistake (copy-pasted note), restored after re-reading; clean evidence, answer stated in book",
+      "book_013": "first marked bad, restored after re-reading: 1104 bits stated explicitly in evidence"
+    },
+    "note_corrected_still_dropped": {
+      "book_062": "question gives away the answer (codeword Xn has length n by definition of the scheme); tests nothing"
+    }
+  },
+  "second_spot_check_final": {
+    "checked": 12,
+    "ok": 7,
+    "bad": 5,
+    "bad_ids": [
+      "book_014",
+      "book_045",
+      "book_053",
+      "book_056",
+      "book_062"
+    ],
+    "timestamp": "2026-12-22T10:08:37.717193"
+  }
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 from collections import defaultdict
 from typing import Any, Literal
@@ -246,24 +247,61 @@ def _avg(values: list[float | int]) -> float | None:
     return sum(values) / len(values)
 
 
+def bootstrap_ci(
+    values: list[float | int],
+    *,
+    n_boot: int = 2000,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> tuple[float, float] | None:
+    """Compute a deterministic percentile bootstrap confidence interval for the mean."""
+    if not values:
+        return None
+    if len(values) == 1:
+        v = float(values[0])
+        return (v, v)
+    rng = random.Random(seed)
+    n = len(values)
+    means: list[float] = []
+    for _ in range(n_boot):
+        sample = [values[rng.randrange(n)] for _ in range(n)]
+        means.append(sum(sample) / n)
+    means.sort()
+    lo_idx = max(0, int((alpha / 2) * n_boot))
+    hi_idx = min(n_boot - 1, int((1.0 - alpha / 2) * n_boot) - 1)
+    return (means[lo_idx], means[hi_idx])
+
+
 def _compute_bucket_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate evaluation metrics over a slice of question results."""
+    """Aggregate evaluation metrics (with 95% bootstrap CIs) over a slice of results."""
     n = len(rows)
     hit_vals = [r["retrieval_hit"] for r in rows if r.get("retrieval_hit") is not None]
     unans_rows = [r for r in rows if r.get("category") == "unanswerable"]
     ans_rows = [r for r in rows if r.get("category") in ("book", "web")]
 
+    corr_vals = [r["correct"] for r in rows]
+    faith_vals = [r["faithful"] for r in rows]
+    ref_vals = [r["refused"] for r in unans_rows]
+    fref_vals = [r["refused"] for r in ans_rows]
+    cit_vals = [r["citation_compliant"] for r in rows]
+
     return {
         "n": n,
         "retrieval_hit_rate": _avg(hit_vals),
+        "retrieval_hit_ci": bootstrap_ci(hit_vals),
         "retrieval_n": len(hit_vals),
-        "answer_correctness": _avg([r["correct"] for r in rows]),
-        "faithfulness": _avg([r["faithful"] for r in rows]),
-        "refusal_accuracy": _avg([r["refused"] for r in unans_rows]),
+        "answer_correctness": _avg(corr_vals),
+        "answer_correctness_ci": bootstrap_ci(corr_vals),
+        "faithfulness": _avg(faith_vals),
+        "faithfulness_ci": bootstrap_ci(faith_vals),
+        "refusal_accuracy": _avg(ref_vals),
+        "refusal_accuracy_ci": bootstrap_ci(ref_vals),
         "refusal_n": len(unans_rows),
-        "false_refusal_rate": _avg([r["refused"] for r in ans_rows]),
+        "false_refusal_rate": _avg(fref_vals),
+        "false_refusal_ci": bootstrap_ci(fref_vals),
         "false_refusal_n": len(ans_rows),
-        "citation_compliance": _avg([r["citation_compliant"] for r in rows]),
+        "citation_compliance": _avg(cit_vals),
+        "citation_compliance_ci": bootstrap_ci(cit_vals),
         "avg_latency_s": _avg([r.get("latency_s", 0.0) for r in rows]),
         "avg_prompt_tokens": _avg([r.get("prompt_tokens", 0) for r in rows]),
         "avg_completion_tokens": _avg([r.get("completion_tokens", 0) for r in rows]),

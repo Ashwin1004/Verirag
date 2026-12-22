@@ -28,7 +28,13 @@ data/documents/*.pdf
 
 # Evaluation temp & draft/result JSON files (contain book excerpts)
 evals/review.csv
+evals/review_backup/
 evals/drafts_meta.json
+evals/dataset.jsonl
+evals/spot_check.csv
+evals/spot_check_2.csv
+evals/spot_check_report.md
+evals/triage_report.md
 evals/results/*.json
 evals/results/*.tmp
 

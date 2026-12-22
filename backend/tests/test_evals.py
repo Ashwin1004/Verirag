@@ -10,8 +10,10 @@ from unittest.mock import patch
 import pytest
 
 from evals.dataset import REVIEW_COLUMNS, import_review_csv, load_eval_dataset
+from evals.judge_agreement import compute_judge_agreement
 from evals.metrics import (
     JudgeOutput,
+    bootstrap_ci,
     compute_citation_compliance,
     compute_retrieval_hit_rate,
     evaluate_question,
@@ -154,3 +156,26 @@ def test_write_summary_markdown(tmp_path: Path) -> None:
     text = summary_path.read_text(encoding="utf-8")
     assert "| Metric | baseline |" in text
     assert "83.3% (n=6)" in text
+
+
+def test_bootstrap_ci_and_judge_agreement(tmp_path: Path) -> None:
+    """bootstrap_ci computes valid bounds and compute_judge_agreement checks filled CSVs."""
+    ci = bootstrap_ci([1, 1, 1, 0, 1, 0, 1, 1, 0, 1])
+    assert ci is not None
+    lo, hi = ci
+    assert 0.0 <= lo <= 0.7 <= hi <= 1.0
+
+    audit_csv = tmp_path / "judge_audit.csv"
+    with audit_csv.open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(
+            fh,
+            fieldnames=["id", "category", "judge_correct", "judge_correct_reason", "question", "my_verdict"],
+        )
+        w.writeheader()
+        w.writerow({"id": "b1", "category": "book", "judge_correct": "1", "judge_correct_reason": "ok", "question": "Q1", "my_verdict": "1"})
+        w.writerow({"id": "w1", "category": "web", "judge_correct": "0", "judge_correct_reason": "missed", "question": "Q2", "my_verdict": "1"})
+
+    stats = compute_judge_agreement(audit_csv)
+    assert stats["total"] == 2
+    assert stats["agreed"] == 1
+    assert stats["agreement_rate"] == 0.5

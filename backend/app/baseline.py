@@ -185,3 +185,40 @@ def answer(
         "reasoning_tokens": llm_res.reasoning_tokens,
         "cache_hit": llm_res.cache_hit,
     }
+
+
+def answer_closedbook(
+    question: str,
+    *,
+    use_cache: bool = True,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Run closed-book generation (same pipeline model, no retrieval, no context)."""
+    t0 = time.perf_counter()
+    cfg = settings or get_settings()
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are a helpful assistant answering questions on information theory, "
+                "coding, and cryptography. Answer concisely and accurately."
+            ),
+        },
+        {"role": "user", "content": f"Question: {question}"},
+    ]
+    llm_res = complete_text(
+        messages,
+        role="pipeline",
+        use_cache=use_cache,
+        settings=cfg,
+    )
+    return {
+        "answer": llm_res.content,
+        "citations": [],
+        "retrieved_chunks": [],
+        "latency_s": round(time.perf_counter() - t0, 4),
+        "prompt_tokens": llm_res.prompt_tokens,
+        "completion_tokens": llm_res.completion_tokens,
+        "reasoning_tokens": llm_res.reasoning_tokens,
+        "cache_hit": llm_res.cache_hit,
+    }

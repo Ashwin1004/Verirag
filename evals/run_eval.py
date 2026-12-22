@@ -19,6 +19,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.app.baseline import answer as baseline_answer  # noqa: E402
+from backend.app.baseline import answer_closedbook  # noqa: E402
 from evals.dataset import load_eval_dataset  # noqa: E402
 from evals.metrics import evaluate_question, summarize_results  # noqa: E402
 
@@ -30,14 +31,22 @@ PipelineFn = Callable[[str], dict[str, Any]]
 
 VARIANTS: dict[str, PipelineFn] = {
     "baseline": lambda q: baseline_answer(q, use_cache=True),
+    "closedbook": lambda q: answer_closedbook(q, use_cache=True),
 }
 
 
-def _fmt_pct(val: float | None, n: int | None = None) -> str:
-    """Format a [0, 1] metric as percentage with `(n=...)` suffix."""
+def _fmt_pct(
+    val: float | None,
+    n: int | None = None,
+    ci: tuple[float, float] | list[float] | None = None,
+) -> str:
+    """Format a `[0, 1]` rate as percentage with optional 95% CI and `(n=...)`."""
     if val is None or n == 0:
         return "—"
     pct = f"{val * 100:.1f}%"
+    if ci is not None and n is not None and n >= 2:
+        lo, hi = float(ci[0]) * 100, float(ci[1]) * 100
+        pct = f"{pct} [{lo:.1f}%, {hi:.1f}%]"
     return f"{pct} (n={n})" if n is not None else pct
 
 
@@ -58,21 +67,66 @@ def _build_summary_rows(summary: dict[str, Any]) -> list[tuple[str, str]]:
 
     return [
         ("Total Questions", str(ov.get("n", 0))),
-        ("Retrieval Hit Rate (book)", _fmt_pct(book.get("retrieval_hit_rate"), book.get("retrieval_n"))),
-        ("Answer Correctness (overall)", _fmt_pct(ov.get("answer_correctness"), ov.get("n"))),
-        ("Answer Correctness (book)", _fmt_pct(book.get("answer_correctness"), book.get("n"))),
-        ("Answer Correctness (web)", _fmt_pct(web.get("answer_correctness"), web.get("n"))),
-        ("Answer Correctness (unanswerable)", _fmt_pct(unans.get("answer_correctness"), unans.get("n"))),
-        ("Faithfulness (overall)", _fmt_pct(ov.get("faithfulness"), ov.get("n"))),
-        ("Faithfulness (book)", _fmt_pct(book.get("faithfulness"), book.get("n"))),
-        ("Faithfulness (web)", _fmt_pct(web.get("faithfulness"), web.get("n"))),
-        ("Faithfulness (unanswerable)", _fmt_pct(unans.get("faithfulness"), unans.get("n"))),
-        ("Refusal Accuracy (unanswerable)", _fmt_pct(unans.get("refusal_accuracy"), unans.get("refusal_n"))),
-        ("False Refusal Rate (book+web)", _fmt_pct(ov.get("false_refusal_rate"), ov.get("false_refusal_n"))),
-        ("False Refusal Rate (book)", _fmt_pct(book.get("false_refusal_rate"), book.get("false_refusal_n"))),
-        ("False Refusal Rate (web)", _fmt_pct(web.get("false_refusal_rate"), web.get("false_refusal_n"))),
-        ("Citation Compliance (overall)", _fmt_pct(ov.get("citation_compliance"), ov.get("n"))),
-        ("Citation Compliance (book)", _fmt_pct(book.get("citation_compliance"), book.get("n"))),
+        (
+            "Retrieval Hit Rate (book)",
+            _fmt_pct(book.get("retrieval_hit_rate"), book.get("retrieval_n"), book.get("retrieval_hit_ci")),
+        ),
+        (
+            "Answer Correctness (overall)",
+            _fmt_pct(ov.get("answer_correctness"), ov.get("n"), ov.get("answer_correctness_ci")),
+        ),
+        (
+            "Answer Correctness (book)",
+            _fmt_pct(book.get("answer_correctness"), book.get("n"), book.get("answer_correctness_ci")),
+        ),
+        (
+            "Answer Correctness (web)",
+            _fmt_pct(web.get("answer_correctness"), web.get("n"), web.get("answer_correctness_ci")),
+        ),
+        (
+            "Answer Correctness (unanswerable)",
+            _fmt_pct(unans.get("answer_correctness"), unans.get("n"), unans.get("answer_correctness_ci")),
+        ),
+        (
+            "Faithfulness (overall)",
+            _fmt_pct(ov.get("faithfulness"), ov.get("n"), ov.get("faithfulness_ci")),
+        ),
+        (
+            "Faithfulness (book)",
+            _fmt_pct(book.get("faithfulness"), book.get("n"), book.get("faithfulness_ci")),
+        ),
+        (
+            "Faithfulness (web)",
+            _fmt_pct(web.get("faithfulness"), web.get("n"), web.get("faithfulness_ci")),
+        ),
+        (
+            "Faithfulness (unanswerable)",
+            _fmt_pct(unans.get("faithfulness"), unans.get("n"), unans.get("faithfulness_ci")),
+        ),
+        (
+            "Refusal Accuracy (unanswerable)",
+            _fmt_pct(unans.get("refusal_accuracy"), unans.get("refusal_n"), unans.get("refusal_accuracy_ci")),
+        ),
+        (
+            "False Refusal Rate (book+web)",
+            _fmt_pct(ov.get("false_refusal_rate"), ov.get("false_refusal_n"), ov.get("false_refusal_ci")),
+        ),
+        (
+            "False Refusal Rate (book)",
+            _fmt_pct(book.get("false_refusal_rate"), book.get("false_refusal_n"), book.get("false_refusal_ci")),
+        ),
+        (
+            "False Refusal Rate (web)",
+            _fmt_pct(web.get("false_refusal_rate"), web.get("false_refusal_n"), web.get("false_refusal_ci")),
+        ),
+        (
+            "Citation Compliance (overall)",
+            _fmt_pct(ov.get("citation_compliance"), ov.get("n"), ov.get("citation_compliance_ci")),
+        ),
+        (
+            "Citation Compliance (book)",
+            _fmt_pct(book.get("citation_compliance"), book.get("n"), book.get("citation_compliance_ci")),
+        ),
         ("Avg Latency (s)", _fmt_num(ov.get("avg_latency_s"), ".2f", ov.get("n"))),
         ("Avg Prompt Tokens", _fmt_num(ov.get("avg_prompt_tokens"), ".0f", ov.get("n"))),
         ("Avg Completion Tokens", _fmt_num(ov.get("avg_completion_tokens"), ".0f", ov.get("n"))),
@@ -104,9 +158,9 @@ def write_summary_markdown(
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _load_existing_summaries_from_disk(results_dir: Path) -> dict[str, dict[str, Any]]:
-    """Load the latest full (non-smoke-test) summary per variant from `results_dir`."""
-    latest: dict[str, tuple[float, dict[str, Any]]] = {}
+def _load_existing_columns_from_disk(results_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load the latest non-smoke summary columns (`<variant> (test)`, `<variant> (dev)`) from disk."""
+    latest_payloads: dict[str, tuple[float, dict[str, Any]]] = {}
     for path in sorted(results_dir.glob("*.json")):
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -115,12 +169,27 @@ def _load_existing_summaries_from_disk(results_dir: Path) -> dict[str, dict[str,
         if payload.get("smoke_test"):
             continue
         variant = payload.get("variant")
-        summary = payload.get("summary")
-        if variant and isinstance(summary, dict):
+        if variant and isinstance(payload.get("results"), list):
             mtime = path.stat().st_mtime
-            if variant not in latest or mtime > latest[variant][0]:
-                latest[variant] = (mtime, summary)
-    return {v: s for v, (_, s) in latest.items()}
+            if variant not in latest_payloads or mtime > latest_payloads[variant][0]:
+                latest_payloads[variant] = (mtime, payload)
+
+    columns: dict[str, dict[str, Any]] = {}
+    for variant, (_, payload) in latest_payloads.items():
+        results = payload["results"]
+        split_arg = payload.get("split", "test")
+        if split_arg == "all":
+            test_rows = [r for r in results if r.get("split") == "test"]
+            dev_rows = [r for r in results if r.get("split") == "dev"]
+            if test_rows:
+                columns[f"{variant} (test)"] = summarize_results(test_rows)
+            if dev_rows:
+                columns[f"{variant} (dev)"] = summarize_results(dev_rows)
+            if not test_rows and not dev_rows:
+                columns[variant] = summarize_results(results)
+        else:
+            columns[f"{variant} ({split_arg})"] = summarize_results(results)
+    return columns
 
 
 def run_evaluation(
@@ -141,8 +210,13 @@ def run_evaluation(
         allow_unreviewed=allow_unreviewed,
         split=split,  # type: ignore[arg-type]
         category=category,
-        limit=limit,
+        limit=None if (variant == "closedbook" and category is None) else limit,
     )
+    if variant == "closedbook" and category is None:
+        dataset = [r for r in dataset if r.get("category") in ("book", "web")]
+        if limit is not None and limit > 0:
+            dataset = dataset[:limit]
+
     if not dataset:
         raise RuntimeError(f"No evaluation rows matched split='{split}', category={category}.")
 
@@ -201,18 +275,21 @@ def run_evaluation(
             {f"{variant} ({split}, smoke)": final_summary},
             note="Smoke-test run (--allow-unreviewed / --limit); not final benchmark numbers.",
         )
+        display_summary = final_summary
+        display_title = f"Evaluation Summary: {variant} ({split}, smoke)"
     else:
-        all_summaries = _load_existing_summaries_from_disk(RESULTS_DIR)
-        all_summaries[variant] = final_summary
+        columns = _load_existing_columns_from_disk(RESULTS_DIR)
         write_summary_markdown(
-            all_summaries,
-            note=f"Evaluated on `{split}` split (dev=30% for tuning, test=70% held-out).",
+            columns,
+            note="Test split (70% held-out) is the primary benchmark; dev split (30%) is for tuning in Phases 4-5. Rates include 95% bootstrap CIs.",
         )
+        display_summary = columns.get(f"{variant} (test)", final_summary)
+        display_title = f"Evaluation Summary: {variant} (test)" if f"{variant} (test)" in columns else f"Evaluation Summary: {variant} ({split})"
 
-    table = Table(title=f"Evaluation Summary: {variant} (split={split})")
+    table = Table(title=display_title)
     table.add_column("Metric", style="bold")
     table.add_column("Value")
-    for label, val in _build_summary_rows(final_summary):
+    for label, val in _build_summary_rows(display_summary):
         table.add_row(label, val)
     console.print(table)
     console.print(f"[green]Saved results:[/green] {out_path}")
