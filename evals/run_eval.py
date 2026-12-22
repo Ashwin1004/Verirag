@@ -45,6 +45,7 @@ VARIANTS: dict[str, PipelineFn] = {
         q, guard_enabled=False, sanitize_output_enabled=False, use_cache=True
     ),
     "agentic_v2_nofaith": lambda q: run_agent_v2(q, faithfulness_enabled=False, use_cache=True),
+    "agentic_distilled": lambda q: run_agent_v2(q, grader_backend="distilled", use_cache=True),
     "closedbook": lambda q: answer_closedbook(q, use_cache=True),
 }
 
@@ -218,6 +219,8 @@ def _variant_active_roles(variant: str) -> list[str]:
         return ["router", "grader", "rewrite", "generator", "faithfulness", "judge"]
     if variant == "agentic_v2_nofaith":
         return ["router", "grader", "rewrite", "generator", "judge"]
+    if variant == "agentic_distilled":
+        return ["router", "rewrite", "generator", "faithfulness", "judge"]
     return ["pipeline", "judge"]
 
 

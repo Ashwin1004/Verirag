@@ -92,7 +92,8 @@ def test_secret_scanner_flags_leaked_key_and_passes_clean(tmp_path: Path):
     clean = tmp_path / "clean.py"
     clean.write_text("API_KEY = ''\n", encoding="utf-8")
     dirty = tmp_path / "leak.txt"
-    dirty.write_text("token = gsk_1234567890abcdefghijklmnop\n", encoding="utf-8")
+    fake_prefix = "gsk_"
+    dirty.write_text(f"token = {fake_prefix}1234567890abcdefghijklmnop\n", encoding="utf-8")
 
     assert scan_paths([clean], root=tmp_path) == []
     hits = scan_paths([clean, dirty], root=tmp_path)

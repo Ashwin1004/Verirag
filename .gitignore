@@ -41,6 +41,10 @@ evals/results/*.json
 evals/results/*.tmp
 evals/redteam/results/
 
+# Distilled grader training data & checkpoints (may derive from copyrighted textbook)
+training/data/
+training/artifacts/
+
 # Caches
 .cache/
 .diskcache/

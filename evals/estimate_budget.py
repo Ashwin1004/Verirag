@@ -66,6 +66,14 @@ def _variant_role_calls(
         if has_faith:
             roles_dict["faithfulness"] = (math.ceil(n_total * 0.9), n_total * 2)
         return roles_dict
+    if variant == "agentic_distilled":
+        return {
+            "router": (n_total, n_total),
+            "rewrite": (math.ceil(n_total * 0.4), n_total * max_retries),
+            "generator": (math.ceil(n_total * 0.9), n_total * 2),
+            "faithfulness": (math.ceil(n_total * 0.9), n_total * 2),
+            "judge": (n_total, n_total),
+        }
     raise ValueError(f"Unknown variant '{variant}' for budget estimation.")
 
 

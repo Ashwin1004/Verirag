@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from backend.app.config import Settings, get_role_model, get_settings
 from backend.app.graph.confidence import compute_confidence
+from backend.app.graph.distilled_grader import score_passages_distilled
 from backend.app.graph.guard import (
     check_input_guard,
     format_untrusted_sources,
@@ -185,20 +186,65 @@ def grade_v2_node(
     state: AgentState,
     *,
     v2_prompts_active: bool = True,
+    grader_backend: str | None = None,
+    distilled_scorer_fn: Any | None = None,
     settings: Settings | None = None,
     use_cache: bool = True,
 ) -> dict[str, Any]:
-    """Grade `<untrusted_source>`-delimited passages (or frozen grader when all v2 flags are off)."""
-    if not v2_prompts_active:
+    """Grade `<untrusted_source>` passages via LLM or distilled classifier (`GRADER_BACKEND=distilled`)."""
+    cfg = settings or get_settings()
+    backend = (grader_backend or cfg.GRADER_BACKEND).lower()
+
+    if not v2_prompts_active and backend != "distilled":
         return grade_node(state, settings=settings, use_cache=use_cache)
 
     t0 = time.perf_counter()
-    cfg = settings or get_settings()
     src_type = state.get("source_type") or "documents"
     active_chunks = list(
         state.get("web_results") if src_type == "web" else state.get("retrieved_chunks") or []
     )
     model_canon = canonical_model_name(get_role_model("grader", cfg))
+
+    if backend == "distilled":
+        scored = score_passages_distilled(
+            state["question"],
+            active_chunks,
+            settings=cfg,
+            scorer_fn=distilled_scorer_fn,
+        )
+        grade_dict = {
+            "sufficient": scored["sufficient"],
+            "reason": scored["reason"],
+            "useful_chunks": scored["useful_chunks"] or list(range(1, len(scored["kept_chunks"]) + 1)),
+            "false_premise": False,
+        }
+        _log_grader_call(
+            question=state["question"],
+            chunks=active_chunks,
+            decision=bool(scored["sufficient"]),
+            reason=scored["reason"],
+            source_type=src_type,
+            settings=cfg,
+        )
+        out: dict[str, Any] = {
+            "grade": grade_dict,
+            "trace": _append_trace(
+                state,
+                {
+                    "node": "grade",
+                    "decision": f"distilled:sufficient={scored['sufficient']}",
+                    "detail": scored["reason"][:140],
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "tokens": 0,
+                    "model": f"distilled:{cfg.DISTILLED_GRADER_MODEL_PATH.name}",
+                },
+            ),
+        }
+        if src_type == "web":
+            out["web_results"] = scored["kept_chunks"]
+        else:
+            out["retrieved_chunks"] = scored["kept_chunks"]
+        return out
 
     if not active_chunks:
         grade_dict = {

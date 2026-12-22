@@ -127,6 +127,11 @@ class Settings(BaseSettings):
     LANGFUSE_ENABLED: bool = True
     EXAMPLES_PATH: Path = ROOT_DIR / "backend" / "app" / "examples.json"
 
+    # Phase G1 distilled grader settings
+    GRADER_BACKEND: Literal["llm", "distilled"] = "llm"
+    DISTILLED_GRADER_MODEL_PATH: Path = ROOT_DIR / "training" / "artifacts" / "distilled_grader"
+    DISTILLED_GRADER_THRESHOLD: float = 0.50
+
     # Local paths
     CACHE_DIR: Path = ROOT_DIR / ".diskcache"
     DATA_DIR: Path = ROOT_DIR / "data"

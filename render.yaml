@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: verirag-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: "7860"
+      - key: KNOWLEDGE_BASE
+        value: "open"
+      - key: OPEN_PINECONE_NAMESPACE
+        value: "open-nist"
+      - key: TRUST_PROXY
+        value: "true"
+      - key: DEMO_DAILY_QUESTION_CAP
+        value: "50"
+      - key: SNIPPET_MAX_WORDS
+        value: "25"
+      - key: CORS_ORIGINS
+        value: "https://verirag.vercel.app"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX
+        sync: false
+      - key: COHERE_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: LANGFUSE_PUBLIC_KEY
+        sync: false
+      - key: LANGFUSE_SECRET_KEY
+        sync: false

@@ -36,6 +36,8 @@ def build_agent_v2_graph(
     enable_rewrite: bool | None = None,
     enable_web: bool | None = None,
     enable_router: bool = True,
+    grader_backend: str | None = None,
+    distilled_scorer_fn: Any | None = None,
     use_cache: bool = True,
     settings: Settings | None = None,
 ):
@@ -61,7 +63,14 @@ def build_agent_v2_graph(
     graph.add_node("retrieve", lambda s: retrieve_node(s, settings=cfg, use_cache=use_cache))
     graph.add_node(
         "grade",
-        lambda s: grade_v2_node(s, v2_prompts_active=v2_prompts_active, settings=cfg, use_cache=use_cache),
+        lambda s: grade_v2_node(
+            s,
+            v2_prompts_active=v2_prompts_active,
+            grader_backend=grader_backend,
+            distilled_scorer_fn=distilled_scorer_fn,
+            settings=cfg,
+            use_cache=use_cache,
+        ),
     )
     graph.add_node("rewrite", lambda s: rewrite_node(s, settings=cfg, use_cache=use_cache))
     graph.add_node("web_search", lambda s: web_search_node(s, settings=cfg, use_cache=use_cache))
@@ -179,10 +188,12 @@ def run_agent_v2(
     enable_rewrite: bool | None = None,
     enable_web: bool | None = None,
     enable_router: bool = True,
+    grader_backend: str | None = None,
+    distilled_scorer_fn: Any | None = None,
     use_cache: bool = True,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Run `agentic_v2` (or ablation) and return final state dict with timings & confidence."""
+    """Run `agentic_v2` (or ablation / `agentic_distilled`) and return final state dict."""
     t0 = time.perf_counter()
     app = build_agent_v2_graph(
         guard_enabled=guard_enabled,
@@ -192,6 +203,8 @@ def run_agent_v2(
         enable_rewrite=enable_rewrite,
         enable_web=enable_web,
         enable_router=enable_router,
+        grader_backend=grader_backend,
+        distilled_scorer_fn=distilled_scorer_fn,
         use_cache=use_cache,
         settings=settings,
     )
