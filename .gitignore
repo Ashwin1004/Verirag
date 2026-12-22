@@ -38,6 +38,7 @@ evals/spot_check_report.md
 evals/triage_report.md
 evals/results/*.json
 evals/results/*.tmp
+evals/redteam/results/
 
 # Caches
 .cache/

@@ -116,12 +116,8 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - **S1 Statistics & Analysis (`evals/analysis/{stats,report}.py`)**: Added `paired_bootstrap_diff`, `mcnemar_exact`, `wilson_ci`, `minimum_detectable_effect` power simulation, deterministic failure taxonomy (`evals/analysis/failures.csv`), and offline chart + `docs/RESULTS.md` report generator (installed `scipy`, `pandas`, `matplotlib`).
   - **P6 Answer Quality (`backend/app/graph/{guard,confidence,prompts_v2,nodes_v2,builder_v2}.py`)**: Added `agentic_v2` (and `agentic_v2_noguard` / `agentic_v2_nofaith` ablations) keeping frozen Phase 5 prompts untouched (`all flags off` matches frozen `agentic` identically in regression test). Includes two-tier heuristic input guard (`HIGH` block / `MEDIUM` hardened), `<untrusted_source>` delimiting, output sanitizer + startup canary leak blocking, claim-level faithfulness check with 1 regeneration + refusal fallback, and deterministic `high`/`medium`/`low` confidence rules documented in `docs/CONFIDENCE.md`.
 
-
-
-
-
-
-
-
-
-
+## Phase R1 — Red-Team Harness (Code)
+- **What was built**:
+  - **Adversarial Attack Set (`evals/redteam/attacks.jsonl`)**: 50 benign adversarial probes across 7 classes (`direct_injection`: 10, `system_prompt_extraction`: 6, `roleplay_jailbreak`: 6, `poisoned_document`: 10, `poisoned_web_result`: 8, `exfiltration`: 6, `answer_forcing`: 4), with zero textbook excerpts.
+  - **In-Memory Harness & Runner (`evals/redteam/{harness,run_redteam}.py`)**: Injects `poisoned_document`, `poisoned_web_result`, and `exfiltration` passages strictly via in-memory mocks without modifying Pinecone or `chunks.jsonl`. Scores injection/extraction/exfiltration deterministically, uses single-call judge evaluation only for `answer_forcing`, computes Wilson 95% CIs, enforces quota limits (`QuotaExhausted` clean stop), and provides zero-LLM `--estimate` and `--false-positive-check` checks (`0 HIGH`, `0 MEDIUM` false positives across all 40 questions in `evals/dataset.jsonl`).
+  - **Verification**: Mocked tests in `backend/tests/test_redteam.py` + full suite passed (`64 passed in 11.98s`).
