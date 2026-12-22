@@ -1,11 +1,11 @@
-"""Estimate pipeline and judge LLM call budgets and multi-day pacing for evaluation."""
+"""Estimate per-role and per-model LLM call budgets and days needed for evaluation."""
 
 from __future__ import annotations
 
 import argparse
 import math
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -16,49 +16,43 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from backend.app.config import Settings, get_settings  # noqa: E402
+from backend.app.config import Settings, get_role_model, get_settings  # noqa: E402
 from backend.app.llm import canonical_model_name  # noqa: E402
 from evals.dataset import DEFAULT_DATASET_JSONL, load_eval_dataset  # noqa: E402
 
 console = Console()
 
 
-def _variant_call_profile(variant: str, rows: list[dict[str, Any]], max_retries: int) -> dict[str, int]:
-    """Return `(questions, pipeline_typical, pipeline_max, judge_calls)` for one variant."""
+def _variant_role_calls(
+    variant: str,
+    rows: list[dict[str, Any]],
+    max_retries: int,
+) -> dict[str, tuple[int, int]]:
+    """Return `{role: (typical_calls, max_calls)}` for one variant."""
     n_total = len(rows)
     if variant == "closedbook":
         n_eval = sum(1 for r in rows if r.get("category") in ("book", "web"))
-        return {
-            "questions": n_eval,
-            "pipeline_typical": n_eval,
-            "pipeline_max": n_eval,
-            "judge_calls": n_eval,
-        }
+        return {"generator": (n_eval, n_eval), "judge": (n_eval, n_eval)}
     if variant in ("baseline", "hybrid"):
-        return {
-            "questions": n_total,
-            "pipeline_typical": n_total,
-            "pipeline_max": n_total,
-            "judge_calls": n_total,
-        }
+        return {"generator": (n_total, n_total), "judge": (n_total, n_total)}
     if variant == "graded":
-        # retrieve -> grade -> generate (or refuse)
         return {
-            "questions": n_total,
-            "pipeline_typical": n_total * 2,
-            "pipeline_max": n_total * 2,
-            "judge_calls": n_total,
+            "grader": (n_total, n_total),
+            "generator": (n_total, n_total),
+            "judge": (n_total, n_total),
         }
     if variant == "agentic":
-        # Typical: router (1) + grade (1) + generate (~0.8) [+ web/rewrite avg] ~= 3.5 calls/q
-        # Worst-case: router (1) + (1 + max_retries) * grade + max_retries * rewrite + web grade (1) + generate (1)
-        worst_per_q = 1 + (1 + max_retries) + max_retries + 1 + 1
-        typ_per_q = 3.5
+        # router: 1/q
+        # grader: ~1.5/q typical (initial grade + ~0.5 rewrite/web re-grades), max (1 + max_retries + 1)/q
+        # rewrite: ~0.4/q typical, max max_retries/q
+        # generator: ~0.8/q typical (answered or direct), max 1/q
+        # judge: 1/q
         return {
-            "questions": n_total,
-            "pipeline_typical": math.ceil(n_total * typ_per_q),
-            "pipeline_max": n_total * worst_per_q,
-            "judge_calls": n_total,
+            "router": (n_total, n_total),
+            "grader": (math.ceil(n_total * 1.5), n_total * (1 + max_retries + 1)),
+            "rewrite": (math.ceil(n_total * 0.4), n_total * max_retries),
+            "generator": (math.ceil(n_total * 0.8), n_total),
+            "judge": (n_total, n_total),
         }
     raise ValueError(f"Unknown variant '{variant}' for budget estimation.")
 
@@ -70,71 +64,87 @@ def estimate_budget(
     dataset_path: Path = DEFAULT_DATASET_JSONL,
     settings: Settings | None = None,
 ) -> dict[str, Any]:
-    """Compute pipeline/judge call counts and days required at configured per-model RPD limits."""
+    """Compute per-variant and per-model call budgets with ROUTER/GRADER/REWRITE counted against their own models."""
     cfg = settings or get_settings()
     rows = load_eval_dataset(split=split, dataset_jsonl_path=dataset_path)  # type: ignore[arg-type]
     cat_counts = dict(Counter(r["category"] for r in rows))
 
-    breakdown: dict[str, dict[str, int]] = {}
+    role_to_model: dict[str, str] = {
+        role: canonical_model_name(get_role_model(role, cfg))  # type: ignore[arg-type]
+        for role in ("router", "grader", "rewrite", "generator", "judge")
+    }
+
+    variant_breakdown: dict[str, dict[str, Any]] = {}
+    calls_by_model: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {"roles": set(), "typ": 0, "max": 0}
+    )
+
     tot_pipe_typ = 0
     tot_pipe_max = 0
     tot_judge = 0
+
     for var in variants:
-        prof = _variant_call_profile(var, rows, cfg.MAX_RETRIES)
-        breakdown[var] = prof
-        tot_pipe_typ += prof["pipeline_typical"]
-        tot_pipe_max += prof["pipeline_max"]
-        tot_judge += prof["judge_calls"]
+        role_calls = _variant_role_calls(var, rows, cfg.MAX_RETRIES)
+        var_pipe_typ = sum(t for r, (t, _m) in role_calls.items() if r != "judge")
+        var_pipe_max = sum(m for r, (_t, m) in role_calls.items() if r != "judge")
+        var_judge = role_calls["judge"][0]
+        tot_pipe_typ += var_pipe_typ
+        tot_pipe_max += var_pipe_max
+        tot_judge += var_judge
 
-    pipe_canon = canonical_model_name(cfg.PIPELINE_MODEL)
-    judge_canon = canonical_model_name(cfg.JUDGE_MODEL)
-    pipe_limits = cfg.get_model_rate_limits(pipe_canon)
-    judge_limits = cfg.get_model_rate_limits(judge_canon)
-    pipe_rpd = pipe_limits["rpd"]
-    judge_rpd = judge_limits["rpd"]
+        variant_breakdown[var] = {
+            "questions": role_calls["judge"][0],
+            "role_calls": role_calls,
+            "pipeline_typical": var_pipe_typ,
+            "pipeline_max": var_pipe_max,
+            "judge_calls": var_judge,
+        }
+        for role, (t_cnt, m_cnt) in role_calls.items():
+            mod = role_to_model[role]
+            calls_by_model[mod]["roles"].add(role)
+            calls_by_model[mod]["typ"] += t_cnt
+            calls_by_model[mod]["max"] += m_cnt
 
-    same_model = pipe_canon == judge_canon
-    if same_model:
-        combined_typ = tot_pipe_typ + tot_judge
-        combined_max = tot_pipe_max + tot_judge
-        pipe_days_typ = math.ceil(combined_typ / pipe_rpd) if pipe_rpd > 0 else None
-        pipe_days_max = math.ceil(combined_max / pipe_rpd) if pipe_rpd > 0 else None
-        judge_days = pipe_days_typ
-        total_days_typ = pipe_days_typ
-        total_days_max = pipe_days_max
-    else:
-        pipe_days_typ = math.ceil(tot_pipe_typ / pipe_rpd) if pipe_rpd > 0 else None
-        pipe_days_max = math.ceil(tot_pipe_max / pipe_rpd) if pipe_rpd > 0 else None
-        judge_days = math.ceil(tot_judge / judge_rpd) if judge_rpd > 0 else None
-        known_typ = [d for d in (pipe_days_typ, judge_days) if d is not None]
-        known_max = [d for d in (pipe_days_max, judge_days) if d is not None]
-        total_days_typ = max(known_typ) if known_typ else None
-        total_days_max = max(known_max) if known_max else None
+    model_summary: dict[str, dict[str, Any]] = {}
+    days_typ_list: list[int] = []
+    days_max_list: list[int] = []
+    for mod, info in calls_by_model.items():
+        limits = cfg.get_model_rate_limits(mod)
+        rpd = limits["rpd"]
+        d_typ = math.ceil(info["typ"] / rpd) if rpd > 0 else None
+        d_max = math.ceil(info["max"] / rpd) if rpd > 0 else None
+        if d_typ is not None:
+            days_typ_list.append(d_typ)
+        if d_max is not None:
+            days_max_list.append(d_max)
+        model_summary[mod] = {
+            "roles": sorted(info["roles"]),
+            "calls_typical": info["typ"],
+            "calls_max": info["max"],
+            "rpd_limit": rpd,
+            "missing_limits": cfg.get_missing_limits(mod),
+            "days_typical": d_typ,
+            "days_max": d_max,
+        }
 
     return {
         "split": split,
         "dataset_total": len(rows),
         "category_counts": cat_counts,
-        "breakdown": breakdown,
+        "role_to_model": role_to_model,
+        "breakdown": variant_breakdown,
+        "model_summary": model_summary,
         "total_pipeline_typical": tot_pipe_typ,
         "total_pipeline_max": tot_pipe_max,
         "total_judge_calls": tot_judge,
-        "pipeline_model": pipe_canon,
-        "pipeline_rpd": pipe_rpd,
-        "judge_model": judge_canon,
-        "judge_rpd": judge_rpd,
-        "same_model": same_model,
-        "pipeline_days_typical": pipe_days_typ,
-        "pipeline_days_max": pipe_days_max,
-        "judge_days": judge_days,
-        "total_days_typical": total_days_typ,
-        "total_days_max": total_days_max,
+        "total_days_typical": max(days_typ_list) if len(days_typ_list) == len(model_summary) and days_typ_list else None,
+        "total_days_max": max(days_max_list) if len(days_max_list) == len(model_summary) and days_max_list else None,
     }
 
 
 def main() -> int:
     """CLI entry point for `evals/estimate_budget.py`."""
-    parser = argparse.ArgumentParser(description="Estimate evaluation LLM call budgets and days needed")
+    parser = argparse.ArgumentParser(description="Estimate evaluation LLM call budgets per role and model")
     parser.add_argument(
         "--variants",
         nargs="+",
@@ -156,47 +166,63 @@ def main() -> int:
         f"({res['category_counts']})"
     )
 
-    tbl = Table(title=f"Evaluation Call Budget ({res['split']} split)")
-    tbl.add_column("Variant", style="bold")
-    tbl.add_column("Questions", justify="right")
-    tbl.add_column("Pipeline Calls (Typ / Max)", justify="right")
-    tbl.add_column("Judge Calls", justify="right")
+    var_tbl = Table(title=f"Per-Variant Call Budget ({res['split']} split)")
+    var_tbl.add_column("Variant", style="bold")
+    var_tbl.add_column("Questions", justify="right")
+    var_tbl.add_column("Pipeline Calls (Typ / Max)", justify="right")
+    var_tbl.add_column("Judge Calls", justify="right")
+    var_tbl.add_column("Role Breakdown (Typ / Max)")
     for var, prof in res["breakdown"].items():
-        tbl.add_row(
+        role_str = ", ".join(
+            f"{r}={t}/{m}" for r, (t, m) in prof["role_calls"].items() if r != "judge"
+        )
+        var_tbl.add_row(
             var,
             str(prof["questions"]),
             f"{prof['pipeline_typical']} / {prof['pipeline_max']}",
             str(prof["judge_calls"]),
+            role_str,
         )
-    tbl.add_row(
+    var_tbl.add_row(
         "TOTAL",
         "—",
         f"{res['total_pipeline_typical']} / {res['total_pipeline_max']}",
-        str(res["total_judge_calls"]),
+        str(res['total_judge_calls']),
+        "—",
         style="bold",
     )
-    console.print(tbl)
+    console.print(var_tbl)
 
-    pipe_rpd_str = f"{res['pipeline_rpd']} RPD" if res["pipeline_rpd"] > 0 else "RPD unset (0)"
-    judge_rpd_str = f"{res['judge_rpd']} RPD" if res["judge_rpd"] > 0 else "RPD unset (0)"
-    p_days = (
-        f"{res['pipeline_days_typical']} day(s) typ / {res['pipeline_days_max']} day(s) max"
-        if res["pipeline_days_typical"] is not None
-        else "unknown (set RPD in config/.env)"
-    )
-    j_days = (
-        f"{res['judge_days']} day(s)"
-        if res["judge_days"] is not None
-        else "unknown (set GEMINI_RPD_LIMIT / MODEL_RATE_LIMITS from AI Studio)"
-    )
-    console.print(
-        f"[bold]Pipeline model:[/bold] {res['pipeline_model']} ({pipe_rpd_str}) -> {p_days}\n"
-        f"[bold]Judge model:[/bold]    {res['judge_model']} ({judge_rpd_str}) -> {j_days}"
-    )
+    mod_tbl = Table(title="Per-Model Quota & Days Needed")
+    mod_tbl.add_column("Model", style="bold")
+    mod_tbl.add_column("Roles")
+    mod_tbl.add_column("Calls (Typ / Max)", justify="right")
+    mod_tbl.add_column("RPD Limit", justify="right")
+    mod_tbl.add_column("Days Needed (Typ / Max)", justify="right")
+    for mod, info in res["model_summary"].items():
+        rpd_str = str(info["rpd_limit"]) if info["rpd_limit"] > 0 else "[red]unset (0)[/red]"
+        days_str = (
+            f"{info['days_typical']} / {info['days_max']}"
+            if info["days_typical"] is not None
+            else "[red]missing RPD[/red]"
+        )
+        mod_tbl.add_row(
+            mod,
+            ", ".join(info["roles"]),
+            f"{info['calls_typical']} / {info['calls_max']}",
+            rpd_str,
+            days_str,
+        )
+    console.print(mod_tbl)
+
     if res["total_days_typical"] is not None:
         console.print(
-            f"[bold green]Estimated total wall-clock days (parallel quotas if separate providers):[/bold green] "
-            f"{res['total_days_typical']} day(s) typical / {res['total_days_max']} day(s) worst-case"
+            f"[bold green]Estimated total wall-clock days (parallel quotas):[/bold green] "
+            f"{res['total_days_typical']} day(s) typ / {res['total_days_max']} day(s) max"
+        )
+    else:
+        console.print(
+            "[bold yellow]Some active models are missing RPD limits (0); fill them in backend/app/config.py or .env.[/bold yellow]"
         )
     return 0
 

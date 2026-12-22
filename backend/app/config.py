@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -30,8 +30,12 @@ class Settings(BaseSettings):
     LANGFUSE_SECRET_KEY: str = Field(default="", repr=False)
     LANGFUSE_HOST: str = "https://cloud.langfuse.com"
 
-    # Models (prefix with 'groq:' or 'gemini:', e.g. 'gemini:gemini-2.5-flash')
+    # Models (prefix with 'groq:' or 'gemini:', e.g. 'gemini:gemini-3.8-flash')
     PIPELINE_MODEL: str = "openai/gpt-oss-20b"
+    ROUTER_MODEL: str = ""
+    GRADER_MODEL: str = ""
+    REWRITE_MODEL: str = ""
+    GENERATOR_MODEL: str = ""
     PIPELINE_REASONING_EFFORT: Literal["low", "medium", "high"] = "low"
     PIPELINE_MAX_COMPLETION_TOKENS: int = 1024
     JUDGE_MODEL: str = "qwen/qwen3.8-27b"
@@ -39,21 +43,33 @@ class Settings(BaseSettings):
     JUDGE_MAX_COMPLETION_TOKENS: int = 512
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
 
+    # Limiter fail-fast threshold: raise QuotaExhausted if daily reset wait exceeds this
+    QUOTA_MAX_WAIT_SECONDS: int = 300
+
     # Groq rate limits (verified from x-ratelimit-* headers: 8000 TPM, 100 RPD; RPM=0 means unset)
     GROQ_RPM_LIMIT: int = 0
     GROQ_TPM_LIMIT: int = 8000
     GROQ_OUTPUT_TPM_LIMIT: int = 0
     GROQ_RPD_LIMIT: int = 100
 
-    # Gemini free-tier rate limits — FILL IN exact values from your Google AI Studio rate-limit page (0 = unset)
+    # Gemini free-tier rate limits — FILL IN exact values from https://aistudio.google.com/rate-limit (0 = unset)
     GEMINI_RPM_LIMIT: int = 0
     GEMINI_TPM_LIMIT: int = 0
     GEMINI_OUTPUT_TPM_LIMIT: int = 0
     GEMINI_RPD_LIMIT: int = 0
 
-    # Optional per-model limit overrides keyed by 'provider:model_id' or 'model_id',
-    # e.g. {"gemini:gemini-2.5-flash": {"rpm": 10, "tpm": 250000, "output_tpm": 0, "rpd": 250}}
-    MODEL_RATE_LIMITS: dict[str, dict[str, int]] = Field(default_factory=dict)
+    # Per-model limit overrides keyed by 'provider:model_id' or 'model_id'.
+    # Fill gemini:gemini-3.8-flash from AI Studio (0 = unset -> refused unless --allow-unset-limits).
+    MODEL_RATE_LIMITS: dict[str, dict[str, int]] = Field(
+        default_factory=lambda: {
+            "gemini:gemini-3.8-flash": {
+                "rpm": 0,  # TODO: fill from aistudio.google.com/rate-limit
+                "tpm": 0,  # TODO: fill from aistudio.google.com/rate-limit
+                "output_tpm": 0,
+                "rpd": 0,  # TODO: fill from aistudio.google.com/rate-limit
+            }
+        }
+    )
 
     PIPELINE_INPUT_COST_PER_1M: float = 0.075
     PIPELINE_OUTPUT_COST_PER_1M: float = 0.30
@@ -99,6 +115,19 @@ class Settings(BaseSettings):
             return "https://cloud.langfuse.com"
         return str(value).strip()
 
+    @model_validator(mode="after")
+    def _default_role_models(self) -> "Settings":
+        """Default per-role pipeline models to `PIPELINE_MODEL` when blank."""
+        if not self.ROUTER_MODEL.strip():
+            self.ROUTER_MODEL = self.PIPELINE_MODEL
+        if not self.GRADER_MODEL.strip():
+            self.GRADER_MODEL = self.PIPELINE_MODEL
+        if not self.REWRITE_MODEL.strip():
+            self.REWRITE_MODEL = self.PIPELINE_MODEL
+        if not self.GENERATOR_MODEL.strip():
+            self.GENERATOR_MODEL = self.PIPELINE_MODEL
+        return self
+
     def get_model_rate_limits(self, model_spec: str) -> dict[str, int]:
         """Return `{rpm, tpm, output_tpm, rpd}` limits for `model_spec`."""
         provider, model_id = parse_model_spec(model_spec)
@@ -123,9 +152,46 @@ class Settings(BaseSettings):
             or {}
         )
         for key in ("rpm", "tpm", "output_tpm", "rpd"):
-            if key in override:
+            if key in override and int(override[key]) > 0:
                 base[key] = int(override[key])
         return base
+
+    def get_missing_limits(self, model_spec: str) -> list[str]:
+        """Return list of required rate-limit fields still unset (<= 0) for `model_spec`."""
+        provider, _ = parse_model_spec(model_spec)
+        limits = self.get_model_rate_limits(model_spec)
+        required = ("rpm", "tpm", "rpd") if provider == "gemini" else ("tpm", "rpd")
+        return [k.upper() for k in required if int(limits.get(k, 0)) <= 0]
+
+
+def get_role_model(
+    role: Literal["pipeline", "router", "grader", "rewrite", "generator", "judge"],
+    settings: Settings | None = None,
+) -> str:
+    """Return the configured model spec for `role` (`pipeline`, `router`, `grader`, `rewrite`, `generator`, `judge`)."""
+    cfg = settings or get_settings()
+    mapping = {
+        "pipeline": cfg.PIPELINE_MODEL,
+        "router": cfg.ROUTER_MODEL or cfg.PIPELINE_MODEL,
+        "grader": cfg.GRADER_MODEL or cfg.PIPELINE_MODEL,
+        "rewrite": cfg.REWRITE_MODEL or cfg.PIPELINE_MODEL,
+        "generator": cfg.GENERATOR_MODEL or cfg.PIPELINE_MODEL,
+        "judge": cfg.JUDGE_MODEL,
+    }
+    if role not in mapping:
+        raise ValueError(f"Unknown model role '{role}'. Expected one of {sorted(mapping)}.")
+    return mapping[role]
+
+
+def get_role_models_map(settings: Settings | None = None) -> dict[str, str]:
+    """Return canonical `'provider:model_id'` strings for every LLM role."""
+    cfg = settings or get_settings()
+    out: dict[str, str] = {}
+    for role in ("pipeline", "router", "grader", "rewrite", "generator", "judge"):
+        spec = get_role_model(role, cfg)  # type: ignore[arg-type]
+        prov, mid = parse_model_spec(spec)
+        out[role] = f"{prov}:{mid}"
+    return out
 
 
 def parse_model_spec(model_spec: str) -> tuple[Literal["groq", "gemini"], str]:

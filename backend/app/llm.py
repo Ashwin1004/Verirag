@@ -26,7 +26,12 @@ from pydantic import BaseModel, ValidationError
 from tenacity import retry, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_base
 
-from backend.app.config import Settings, get_settings, parse_model_spec
+from backend.app.config import (
+    Settings,
+    get_role_model,
+    get_settings,
+    parse_model_spec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +105,37 @@ class StructuredLLMResult(Generic[T]):
     cache_hit: bool
 
 
+class QuotaExhausted(RuntimeError):
+    """Raised when a model's daily or wait-capped quota is exhausted."""
+
+    def __init__(
+        self,
+        model: str,
+        resets_at: str,
+        wait_seconds: float | None = None,
+        message: str | None = None,
+    ) -> None:
+        """Record exhausted `model`, human-readable `resets_at`, and remaining seconds."""
+        self.model = model
+        self.resets_at = resets_at
+        self.wait_seconds = wait_seconds
+        default_msg = (
+            f"Provider daily request limit reached for '{model}' (resets_at={resets_at})."
+        )
+        super().__init__(message or default_msg)
+
+
+def _format_reset_ts(reset_ts: float, reset_policy: str) -> str:
+    """Format an epoch reset timestamp in Pacific time (Gemini) or UTC ISO."""
+    if reset_policy == "midnight_pacific":
+        return datetime.datetime.fromtimestamp(reset_ts, tz=PACIFIC_TZ).strftime(
+            "%Y-%m-%d %H:%M:%S %Z"
+        )
+    return datetime.datetime.fromtimestamp(reset_ts, tz=datetime.timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%S UTC"
+    )
+
+
 class RateLimiter:
     """Thread-safe per-model RPM, TPM, output-TPM, and daily RPD limiter (disk-backed)."""
 
@@ -110,6 +146,7 @@ class RateLimiter:
         rpm_limit: int = 0,
         output_tpm_limit: int = 0,
         reset_policy: Literal["rolling_24h", "midnight_pacific"] = "rolling_24h",
+        max_wait_seconds: int = 300,
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
         state_cache: diskcache.Cache | None = None,
@@ -120,6 +157,7 @@ class RateLimiter:
         self.rpm_limit = rpm_limit
         self.output_tpm_limit = output_tpm_limit
         self.reset_policy = reset_policy
+        self.max_wait_seconds = max_wait_seconds
         self._clock = clock or time.time
         self._sleeper = sleeper or time.sleep
         self._state_cache = state_cache
@@ -234,69 +272,104 @@ class RateLimiter:
         estimated_tokens: int,
         estimated_output_tokens: int = 0,
     ) -> int:
-        """Reserve RPM/TPM/output-TPM/RPD capacity, sleeping when a 60s window is full."""
+        """Reserve RPM/TPM/output-TPM/RPD capacity, sleeping when a short window is full."""
+        prev_now: float | None = None
         while True:
             wait_s = 0.0
             with self._lock:
                 now = self._clock()
+                if prev_now is not None and now <= prev_now:
+                    raise QuotaExhausted(
+                        model=model,
+                        resets_at=_format_reset_ts(now + 60.0, self.reset_policy),
+                        wait_seconds=60.0,
+                        message=(
+                            f"Clock did not advance after rate-limit sleep for '{model}'; "
+                            "aborting to avoid infinite wait."
+                        ),
+                    )
+                prev_now = now
                 self._load_state(model)
                 self._prune(model, now)
 
                 used_today = self._daily_used(model)
                 if self.rpd_limit > 0 and used_today >= self.rpd_limit:
-                    raise RuntimeError(
-                        f"Provider daily request limit reached for '{model}' "
-                        f"({used_today}/{self.rpd_limit} RPD, reset={self.reset_policy})."
+                    if self.reset_policy == "midnight_pacific":
+                        reset_ts = _next_pacific_midnight_ts(now)
+                    else:
+                        req_q = self._request_events[model]
+                        reset_ts = (req_q[0] + 86400.0) if req_q else (now + 86400.0)
+                    wait_needed = max(0.0, reset_ts - now)
+                    resets_at_str = _format_reset_ts(reset_ts, self.reset_policy)
+                    if self.max_wait_seconds <= 0 or wait_needed > self.max_wait_seconds:
+                        raise QuotaExhausted(
+                            model=model,
+                            resets_at=resets_at_str,
+                            wait_seconds=wait_needed,
+                            message=(
+                                f"Provider daily request limit reached for '{model}' "
+                                f"({used_today}/{self.rpd_limit} RPD, reset={self.reset_policy}, "
+                                f"resets_at={resets_at_str})."
+                            ),
+                        )
+                    wait_s = wait_needed + 0.05
+                else:
+                    wait_rpm = 0.0
+                    req60_q = self._request_60s_events[model]
+                    if self.rpm_limit > 0 and len(req60_q) >= self.rpm_limit:
+                        idx = len(req60_q) - self.rpm_limit
+                        wait_rpm = max(0.05, (req60_q[idx] + 60.0) - now)
+
+                    tok_q = self._token_events[model]
+                    wait_tpm = self._token_wait_s(tok_q, self.tpm_limit, estimated_tokens, now)
+
+                    out_q = self._output_token_events[model]
+                    wait_out = self._token_wait_s(
+                        out_q, self.output_tpm_limit, estimated_output_tokens, now
                     )
 
-                wait_rpm = 0.0
-                req60_q = self._request_60s_events[model]
-                if self.rpm_limit > 0 and len(req60_q) >= self.rpm_limit:
-                    idx = len(req60_q) - self.rpm_limit
-                    wait_rpm = max(0.05, (req60_q[idx] + 60.0) - now)
+                    wait_s = max(wait_rpm, wait_tpm, wait_out)
+                    if wait_s <= 0.0:
+                        if self.tpm_limit > 0 and not tok_q and estimated_tokens > self.tpm_limit:
+                            logger.warning(
+                                "Single request estimate (%d tokens) exceeds TPM limit (%d) for %s; proceeding.",
+                                estimated_tokens,
+                                self.tpm_limit,
+                                model,
+                            )
+                        self._next_id += 1
+                        entry_id = self._next_id
+                        tok_q.append([now, estimated_tokens, entry_id])
+                        out_q.append([now, max(0, estimated_output_tokens), entry_id])
+                        req60_q.append(now)
+                        if self.reset_policy == "midnight_pacific":
+                            self._daily_day[model] = _pacific_date_str(now)
+                            self._daily_count[model] = used_today + 1
+                        else:
+                            self._request_events[model].append(now)
+                            self._daily_count[model] = len(self._request_events[model])
+                        self._save_state(model)
+                        return entry_id
 
-                tok_q = self._token_events[model]
-                wait_tpm = self._token_wait_s(tok_q, self.tpm_limit, estimated_tokens, now)
-
-                out_q = self._output_token_events[model]
-                wait_out = self._token_wait_s(
-                    out_q, self.output_tpm_limit, estimated_output_tokens, now
-                )
-
-                wait_s = max(wait_rpm, wait_tpm, wait_out)
-                if wait_s <= 0.0:
-                    if self.tpm_limit > 0 and not tok_q and estimated_tokens > self.tpm_limit:
-                        logger.warning(
-                            "Single request estimate (%d tokens) exceeds TPM limit (%d) for %s; proceeding.",
-                            estimated_tokens,
-                            self.tpm_limit,
-                            model,
+                    if self.max_wait_seconds > 0 and wait_s > self.max_wait_seconds:
+                        reset_ts = now + wait_s
+                        raise QuotaExhausted(
+                            model=model,
+                            resets_at=_format_reset_ts(reset_ts, self.reset_policy),
+                            wait_seconds=wait_s,
                         )
-                    self._next_id += 1
-                    entry_id = self._next_id
-                    tok_q.append([now, estimated_tokens, entry_id])
-                    out_q.append([now, max(0, estimated_output_tokens), entry_id])
-                    req60_q.append(now)
-                    if self.reset_policy == "midnight_pacific":
-                        self._daily_day[model] = _pacific_date_str(now)
-                        self._daily_count[model] = used_today + 1
-                    else:
-                        self._request_events[model].append(now)
-                        self._daily_count[model] = len(self._request_events[model])
-                    self._save_state(model)
-                    return entry_id
 
-                logger.warning(
-                    "Rate limiter waiting %.2fs for %s (rpm=%d/%s, tpm=%d/%s, out_tpm=%d/%s)",
-                    wait_s,
-                    model,
-                    len(req60_q),
-                    self.rpm_limit or "unset",
-                    sum(e[1] for e in tok_q),
-                    self.tpm_limit or "unset",
-                    sum(e[1] for e in out_q),
-                    self.output_tpm_limit or "unset",
-                )
+                    logger.warning(
+                        "Rate limiter waiting %.2fs for %s (rpm=%d/%s, tpm=%d/%s, out_tpm=%d/%s)",
+                        wait_s,
+                        model,
+                        len(req60_q),
+                        self.rpm_limit or "unset",
+                        sum(e[1] for e in tok_q),
+                        self.tpm_limit or "unset",
+                        sum(e[1] for e in out_q),
+                        self.output_tpm_limit or "unset",
+                    )
 
             self._sleeper(wait_s)
 
@@ -411,7 +484,7 @@ def build_cache_key(
 
 _CACHE_LOCK = threading.Lock()
 _CACHES: dict[Path, diskcache.Cache] = {}
-_RATE_LIMITERS: dict[tuple[str, int, int, int, int, str, Path], RateLimiter] = {}
+_RATE_LIMITERS: dict[tuple[str, int, int, int, int, str, int, Path], RateLimiter] = {}
 
 
 def get_llm_cache(cache_dir: Path | None = None) -> diskcache.Cache:
@@ -446,6 +519,7 @@ def get_model_rate_limiter(
         limits["output_tpm"],
         limits["rpd"],
         reset_policy,
+        cfg.QUOTA_MAX_WAIT_SECONDS,
         rl_dir,
     )
     with _CACHE_LOCK:
@@ -457,6 +531,7 @@ def get_model_rate_limiter(
                 rpm_limit=limits["rpm"],
                 output_tpm_limit=limits["output_tpm"],
                 reset_policy=reset_policy,
+                max_wait_seconds=cfg.QUOTA_MAX_WAIT_SECONDS,
                 state_cache=diskcache.Cache(str(rl_dir)),
             )
         return _RATE_LIMITERS[key]
@@ -474,7 +549,7 @@ def list_quota_statuses(
     settings: Settings | None = None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Return daily quota status dicts for configured pipeline/judge and tracked models."""
+    """Return daily quota status dicts for all active role models and tracked models."""
     cfg = settings or get_settings()
     rl_dir = cfg.CACHE_DIR / "ratelimit"
     tracked: list[str] = []
@@ -482,15 +557,13 @@ def list_quota_statuses(
         state_cache = diskcache.Cache(str(rl_dir))
         tracked = list(state_cache.get(_TRACKED_MODELS_KEY, []) or [])
 
-    role_map: dict[str, str] = {}
-    pipe_canon = canonical_model_name(cfg.PIPELINE_MODEL)
-    judge_canon = canonical_model_name(cfg.JUDGE_MODEL)
-    role_map[pipe_canon] = "pipeline"
-    role_map[judge_canon] = "judge" if pipe_canon != judge_canon else "pipeline+judge"
-
-    ordered: list[str] = [pipe_canon]
-    if judge_canon not in ordered:
-        ordered.append(judge_canon)
+    roles_by_model: dict[str, list[str]] = defaultdict(list)
+    ordered: list[str] = []
+    for role in ("pipeline", "router", "grader", "rewrite", "generator", "judge"):
+        canon = canonical_model_name(get_role_model(role, cfg))  # type: ignore[arg-type]
+        roles_by_model[canon].append(role)
+        if canon not in ordered:
+            ordered.append(canon)
     for m in tracked:
         if m not in ordered:
             ordered.append(m)
@@ -499,7 +572,8 @@ def list_quota_statuses(
     for m in ordered:
         lim = get_model_rate_limiter(m, cfg)
         status = lim.quota_status(m, now=now)
-        status["role"] = role_map.get(m, "tracked")
+        status["role"] = "+".join(roles_by_model[m]) if roles_by_model.get(m) else "tracked"
+        status["missing_limits"] = cfg.get_missing_limits(m)
         rows.append(status)
     return rows
 
@@ -521,7 +595,7 @@ def get_gemini_client(settings: Settings | None = None) -> genai.Client:
 
 
 def _resolve_model_params(
-    role: Literal["pipeline", "judge"],
+    role: Literal["pipeline", "router", "grader", "rewrite", "generator", "judge"],
     settings: Settings,
     model: str | None,
     max_completion_tokens: int | None,
@@ -529,11 +603,11 @@ def _resolve_model_params(
 ) -> tuple[str, int, str]:
     """Resolve `(model_spec, max_completion_tokens, reasoning_effort)` by role from config."""
     if role == "judge":
-        resolved_model = model or settings.JUDGE_MODEL
+        resolved_model = model or get_role_model("judge", settings)
         resolved_max = max_completion_tokens or settings.JUDGE_MAX_COMPLETION_TOKENS
         resolved_effort = reasoning_effort or settings.JUDGE_REASONING_EFFORT
     else:
-        resolved_model = model or settings.PIPELINE_MODEL
+        resolved_model = model or get_role_model(role, settings)
         resolved_max = max_completion_tokens or settings.PIPELINE_MAX_COMPLETION_TOKENS
         resolved_effort = reasoning_effort or settings.PIPELINE_REASONING_EFFORT
     return resolved_model, resolved_max, resolved_effort
@@ -803,7 +877,7 @@ def _dispatch_raw(
 def complete_text(
     messages: list[dict[str, str]],
     *,
-    role: Literal["pipeline", "judge"] = "pipeline",
+    role: Literal["pipeline", "router", "grader", "rewrite", "generator", "judge"] = "pipeline",
     model: str | None = None,
     temperature: float = 0.0,
     max_completion_tokens: int | None = None,
@@ -882,7 +956,7 @@ def complete_structured(
     messages: list[dict[str, str]],
     response_model: type[T],
     *,
-    role: Literal["pipeline", "judge"] = "pipeline",
+    role: Literal["pipeline", "router", "grader", "rewrite", "generator", "judge"] = "pipeline",
     model: str | None = None,
     temperature: float = 0.0,
     max_completion_tokens: int | None = None,

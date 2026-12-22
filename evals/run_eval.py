@@ -20,6 +20,8 @@ if str(ROOT_DIR) not in sys.path:
 
 from backend.app.baseline import answer as baseline_answer  # noqa: E402
 from backend.app.baseline import answer_closedbook  # noqa: E402
+from backend.app.config import Settings, get_role_model, get_role_models_map, get_settings  # noqa: E402
+from backend.app.llm import QuotaExhausted, canonical_model_name  # noqa: E402
 from evals.dataset import load_eval_dataset  # noqa: E402
 from evals.metrics import evaluate_question, summarize_results  # noqa: E402
 
@@ -192,6 +194,47 @@ def _load_existing_columns_from_disk(results_dir: Path) -> dict[str, dict[str, A
     return columns
 
 
+def _variant_active_roles(variant: str) -> list[str]:
+    """Return LLM roles invoked by `variant` plus `judge`."""
+    if variant in ("baseline", "closedbook", "hybrid"):
+        return ["generator", "judge"]
+    if variant == "graded":
+        return ["grader", "generator", "judge"]
+    if variant == "agentic":
+        return ["router", "grader", "rewrite", "generator", "judge"]
+    return ["pipeline", "judge"]
+
+
+def _validate_eval_limits(variant: str, settings: Settings, allow_unset_limits: bool) -> None:
+    """Refuse to run real calls when any active model has unset required rate limits."""
+    if allow_unset_limits:
+        return
+    missing_msgs: list[str] = []
+    seen_models: set[str] = set()
+    for role in _variant_active_roles(variant):
+        spec = get_role_model(role, settings)  # type: ignore[arg-type]
+        canon = canonical_model_name(spec)
+        if canon in seen_models:
+            continue
+        seen_models.add(canon)
+        missing = settings.get_missing_limits(canon)
+        if missing:
+            missing_msgs.append(f"{canon} (role={role}): missing {', '.join(missing)}")
+    if missing_msgs:
+        detail = "; ".join(missing_msgs)
+        raise RuntimeError(
+            f"Refusing to run evaluation with unset limits: {detail}. "
+            "Configure limits in backend/app/config.py or .env, or pass --allow-unset-limits for emergencies."
+        )
+
+
+def _save_eval_payload(out_path: Path, payload: dict[str, Any]) -> None:
+    """Write evaluation payload atomically to `out_path`."""
+    tmp_path = out_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(out_path)
+
+
 def run_evaluation(
     *,
     variant: str,
@@ -199,12 +242,20 @@ def run_evaluation(
     limit: int | None = None,
     category: str | None = None,
     allow_unreviewed: bool = False,
+    allow_unset_limits: bool = False,
     resume_path: Path | None = None,
     delay_s: float = 0.0,
+    settings: Settings | None = None,
+    results_dir: Path | None = None,
+    pipeline_fn_override: PipelineFn | None = None,
+    eval_fn_override: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
 ) -> Path:
     """Run `variant` across the dataset, saving resumable per-question JSON and `summary.md`."""
     if variant not in VARIANTS:
         raise ValueError(f"Unknown variant '{variant}'. Available: {sorted(VARIANTS)}")
+
+    cfg = settings or get_settings()
+    _validate_eval_limits(variant, cfg, allow_unset_limits=allow_unset_limits)
 
     dataset = load_eval_dataset(
         allow_unreviewed=allow_unreviewed,
@@ -220,22 +271,40 @@ def run_evaluation(
     if not dataset:
         raise RuntimeError(f"No evaluation rows matched split='{split}', category={category}.")
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = results_dir or RESULTS_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
     if resume_path and resume_path.exists():
         out_path = resume_path
         existing = json.loads(out_path.read_text(encoding="utf-8"))
         completed_results: list[dict[str, Any]] = list(existing.get("results", []))
     else:
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = RESULTS_DIR / f"{variant}_{split}_{ts}.json"
+        out_path = out_dir / f"{variant}_{split}_{ts}.json"
         completed_results = []
 
     done_ids = {r["id"] for r in completed_results}
-    pipeline_fn = VARIANTS[variant]
+    pipeline_fn = pipeline_fn_override or VARIANTS[variant]
+    eval_fn = eval_fn_override or (lambda r, p: evaluate_question(r, p, use_cache=True, settings=cfg))
     is_smoke = bool(allow_unreviewed or limit is not None or category is not None)
+    models_by_role = get_role_models_map(cfg)
 
     if allow_unreviewed:
         console.print("[bold yellow]WARNING: Running with --allow-unreviewed (smoke test only).[/bold yellow]")
+
+    def _build_payload(quota_info: dict[str, str] | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "variant": variant,
+            "split": split,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "smoke_test": is_smoke,
+            "allow_unreviewed": allow_unreviewed,
+            "models_by_role": models_by_role,
+            "summary": summarize_results(completed_results),
+            "results": completed_results,
+        }
+        if quota_info:
+            payload["quota_exhausted"] = quota_info
+        return payload
 
     for idx, row in enumerate(dataset, start=1):
         if row["id"] in done_ids:
@@ -246,25 +315,27 @@ def run_evaluation(
             f"[cyan][{idx}/{len(dataset)}][/cyan] ({row['category']}/{row.get('split', split)}) "
             f"{row['id']}: {row['question'][:75]}"
         )
-        pipe_out = pipeline_fn(row["question"])
-        evaluated = evaluate_question(row, pipe_out, use_cache=True)
+        try:
+            pipe_out = pipeline_fn(row["question"])
+            evaluated = eval_fn(row, pipe_out)
+        except QuotaExhausted as exc:
+            _save_eval_payload(
+                out_path,
+                _build_payload({"model": exc.model, "resets_at": exc.resets_at}),
+            )
+            console.print(
+                f"[bold red]Quota exhausted for '{exc.model}'. Resets at: {exc.resets_at}[/bold red]\n"
+                f"[yellow]Saved {len(completed_results)} completed row(s) to {out_path}.[/yellow]\n"
+                f"[cyan]Resume after reset with:[/cyan] python evals/run_eval.py --variant {variant} "
+                f"--split {split} --resume {out_path}"
+            )
+            raise
+
         evaluated["split"] = row.get("split", split)
         completed_results.append(evaluated)
         done_ids.add(row["id"])
 
-        summary = summarize_results(completed_results)
-        payload = {
-            "variant": variant,
-            "split": split,
-            "timestamp": datetime.datetime.now().isoformat(),
-            "smoke_test": is_smoke,
-            "allow_unreviewed": allow_unreviewed,
-            "summary": summary,
-            "results": completed_results,
-        }
-        tmp_path = out_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp_path.replace(out_path)
+        _save_eval_payload(out_path, _build_payload())
 
         if delay_s > 0 and idx < len(dataset):
             time.sleep(delay_s)
@@ -273,14 +344,16 @@ def run_evaluation(
     if is_smoke:
         write_summary_markdown(
             {f"{variant} ({split}, smoke)": final_summary},
+            summary_path=out_dir / "summary.md",
             note="Smoke-test run (--allow-unreviewed / --limit); not final benchmark numbers.",
         )
         display_summary = final_summary
         display_title = f"Evaluation Summary: {variant} ({split}, smoke)"
     else:
-        columns = _load_existing_columns_from_disk(RESULTS_DIR)
+        columns = _load_existing_columns_from_disk(out_dir)
         write_summary_markdown(
             columns,
+            summary_path=out_dir / "summary.md",
             note="Test split (70% held-out) is the primary benchmark; dev split (30%) is for tuning in Phases 4-5. Rates include 95% bootstrap CIs.",
         )
         display_summary = columns.get(f"{variant} (test)", final_summary)
@@ -293,7 +366,7 @@ def run_evaluation(
         table.add_row(label, val)
     console.print(table)
     console.print(f"[green]Saved results:[/green] {out_path}")
-    console.print(f"[green]Updated summary:[/green] {SUMMARY_MD_PATH}")
+    console.print(f"[green]Updated summary:[/green] {out_dir / 'summary.md'}")
     return out_path
 
 
@@ -308,19 +381,31 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--category", choices=["book", "web", "unanswerable"], default=None)
     parser.add_argument("--allow-unreviewed", action="store_true", help="Smoke test ONLY using review.csv")
+    parser.add_argument(
+        "--allow-unset-limits",
+        action="store_true",
+        help="Emergency override allowing runs when required model limits are 0 (unset)",
+    )
     parser.add_argument("--resume", type=Path, default=None, help="Existing result JSON file to resume")
     parser.add_argument("--delay", type=float, default=0.0, help="Extra delay in seconds between questions")
     args = parser.parse_args()
 
-    run_evaluation(
-        variant=args.variant,
-        split=args.split,
-        limit=args.limit,
-        category=args.category,
-        allow_unreviewed=args.allow_unreviewed,
-        resume_path=args.resume,
-        delay_s=args.delay,
-    )
+    try:
+        run_evaluation(
+            variant=args.variant,
+            split=args.split,
+            limit=args.limit,
+            category=args.category,
+            allow_unreviewed=args.allow_unreviewed,
+            allow_unset_limits=args.allow_unset_limits,
+            resume_path=args.resume,
+            delay_s=args.delay,
+        )
+    except QuotaExhausted:
+        return 2
+    except RuntimeError as exc:
+        console.print(f"[bold red]{exc}[/bold red]")
+        return 1
     return 0
 
 

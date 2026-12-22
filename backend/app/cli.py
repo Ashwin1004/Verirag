@@ -50,18 +50,20 @@ def _print_result(question: str, mode: str, result: dict[str, Any]) -> None:
     console.print(stats_table)
 
 
-def _print_quota_table() -> None:
-    """Render per-model daily quota usage and remaining counts."""
+def _print_quota_table(*, allow_unset_limits: bool = False) -> int:
+    """Render per-model daily quota usage and refuse if active limits are unset."""
     statuses = list_quota_statuses()
     tbl = Table(title="VeriRAG Per-Model Quota Status")
-    tbl.add_column("Model", style="bold")
-    tbl.add_column("Role")
-    tbl.add_column("Used Today", justify="right")
-    tbl.add_column("RPD Limit", justify="right")
-    tbl.add_column("Remaining Today", justify="right")
+    tbl.add_column("Model", style="bold", no_wrap=True)
+    tbl.add_column("Roles")
+    tbl.add_column("Used", justify="right")
+    tbl.add_column("RPD", justify="right")
+    tbl.add_column("Rem", justify="right")
     tbl.add_column("RPM / TPM / Out-TPM")
     tbl.add_column("Reset Policy")
+    tbl.add_column("Missing")
 
+    missing_active: list[tuple[str, list[str]]] = []
     for st in statuses:
         rpd = st["rpd_limit"]
         rpd_str = str(rpd) if rpd > 0 else "unset"
@@ -69,6 +71,9 @@ def _print_quota_table() -> None:
         rpm_str = str(st["rpm_limit"]) if st["rpm_limit"] > 0 else "unset"
         tpm_str = str(st["tpm_limit"]) if st["tpm_limit"] > 0 else "unset"
         out_str = str(st["output_tpm_limit"]) if st["output_tpm_limit"] > 0 else "unset"
+        missing = list(st.get("missing_limits") or [])
+        if missing and st.get("role", "tracked") != "tracked":
+            missing_active.append((st["model"], missing))
         tbl.add_row(
             st["model"],
             st.get("role", ""),
@@ -77,8 +82,19 @@ def _print_quota_table() -> None:
             rem_str,
             f"{rpm_str} / {tpm_str} / {out_str}",
             st["reset_policy"],
+            ", ".join(missing) if missing else "[green]none[/green]",
         )
     console.print(tbl)
+
+    if missing_active and not allow_unset_limits:
+        for mod, miss in missing_active:
+            console.print(
+                f"[bold red]Missing required limits for {mod}: {', '.join(miss)} (currently 0/unset). "
+                f"Refusing real calls until configured in backend/app/config.py or .env "
+                f"(pass --allow-unset-limits for emergencies only).[/bold red]"
+            )
+        return 1
+    return 0
 
 
 def main() -> int:
@@ -99,7 +115,14 @@ def main() -> int:
     )
     ask_parser.add_argument("--no-cache", action="store_true", help="Bypass LLM disk cache")
 
-    subparsers.add_parser("quota", help="Show requests used and remaining today per model")
+    quota_parser = subparsers.add_parser(
+        "quota", help="Show requests used and remaining today per model"
+    )
+    quota_parser.add_argument(
+        "--allow-unset-limits",
+        action="store_true",
+        help="Allow exit 0 even when required limits are 0 (unset)",
+    )
 
     args = parser.parse_args()
     if args.command == "ask":
@@ -108,8 +131,7 @@ def main() -> int:
             _print_result(args.question, args.mode, res)
             return 0
     if args.command == "quota":
-        _print_quota_table()
-        return 0
+        return _print_quota_table(allow_unset_limits=bool(args.allow_unset_limits))
 
     return 1
 
