@@ -1,7 +1,8 @@
-"""Shared Groq LLM client with retry/backoff, disk caching, and TPM/RPD rate limiting."""
+"""Shared multi-provider LLM client (Groq + Gemini) with caching, backoff, and per-model quota tracking."""
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import logging
@@ -12,27 +13,64 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Generic, Literal, TypeVar
+from zoneinfo import ZoneInfo
 
 import diskcache
 import groq
 import tiktoken
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from groq import Groq
 from pydantic import BaseModel, ValidationError
-from tenacity import retry, retry_if_exception_type, stop_after_attempt
+from tenacity import retry, retry_if_exception, stop_after_attempt
 from tenacity.wait import wait_base
 
-from backend.app.config import Settings, get_settings
+from backend.app.config import Settings, get_settings, parse_model_spec
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-_RETRYABLE_EXCEPTIONS = (
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
+_TRACKED_MODELS_KEY = "rl:__models__"
+
+_GROQ_RETRYABLE_TYPES = (
     groq.RateLimitError,
     groq.APIConnectionError,
     groq.APITimeoutError,
     groq.InternalServerError,
 )
+
+
+def _is_retryable_error(exc: BaseException) -> bool:
+    """Return True for transient Groq or Gemini errors (429, 5xx, network/timeouts)."""
+    if isinstance(exc, _GROQ_RETRYABLE_TYPES):
+        return True
+    if isinstance(exc, genai_errors.APIError):
+        return getattr(exc, "code", None) in (429, 500, 502, 503, 504)
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return False
+
+
+def canonical_model_name(model_spec: str) -> str:
+    """Normalize a model spec into `'provider:model_id'`."""
+    provider, model_id = parse_model_spec(model_spec)
+    return f"{provider}:{model_id}"
+
+
+def _pacific_date_str(ts: float) -> str:
+    """Return the `YYYY-MM-DD` date string in `America/Los_Angeles` for epoch `ts`."""
+    return datetime.datetime.fromtimestamp(ts, tz=PACIFIC_TZ).date().isoformat()
+
+
+def _next_pacific_midnight_ts(ts: float) -> float:
+    """Return epoch timestamp of the next midnight in `America/Los_Angeles`."""
+    dt = datetime.datetime.fromtimestamp(ts, tz=PACIFIC_TZ)
+    next_day = dt.date() + datetime.timedelta(days=1)
+    midnight = datetime.datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0, tzinfo=PACIFIC_TZ)
+    return midnight.timestamp()
 
 
 @dataclass(slots=True)
@@ -63,58 +101,140 @@ class StructuredLLMResult(Generic[T]):
 
 
 class RateLimiter:
-    """Thread-safe sliding-window TPM and RPD limiter per model (optionally disk-backed)."""
+    """Thread-safe per-model RPM, TPM, output-TPM, and daily RPD limiter (disk-backed)."""
 
     def __init__(
         self,
         tpm_limit: int = 8000,
         rpd_limit: int = 100,
+        rpm_limit: int = 0,
+        output_tpm_limit: int = 0,
+        reset_policy: Literal["rolling_24h", "midnight_pacific"] = "rolling_24h",
         clock: Callable[[], float] | None = None,
         sleeper: Callable[[float], None] | None = None,
         state_cache: diskcache.Cache | None = None,
     ) -> None:
-        """Initialize limiter with configurable TPM/RPD limits and injectable clock."""
+        """Initialize limiter with per-model RPM/TPM/output-TPM/RPD caps and reset policy."""
         self.tpm_limit = tpm_limit
         self.rpd_limit = rpd_limit
+        self.rpm_limit = rpm_limit
+        self.output_tpm_limit = output_tpm_limit
+        self.reset_policy = reset_policy
         self._clock = clock or time.time
         self._sleeper = sleeper or time.sleep
         self._state_cache = state_cache
         self._lock = threading.Lock()
         self._token_events: dict[str, deque[list[Any]]] = defaultdict(deque)
+        self._output_token_events: dict[str, deque[list[Any]]] = defaultdict(deque)
+        self._request_60s_events: dict[str, deque[float]] = defaultdict(deque)
         self._request_events: dict[str, deque[float]] = defaultdict(deque)
+        self._daily_day: dict[str, str] = {}
+        self._daily_count: dict[str, int] = defaultdict(int)
         self._next_id = 0
 
     def _load_state(self, model: str) -> None:
-        """Load persisted events for `model` when a disk state cache is configured."""
+        """Load persisted events and daily count for `model` from disk."""
         if self._state_cache is None:
             return
         saved = self._state_cache.get(f"rl:{model}")
         if isinstance(saved, dict):
             self._token_events[model] = deque(saved.get("tokens", []))
+            self._output_token_events[model] = deque(saved.get("output_tokens", []))
+            self._request_60s_events[model] = deque(saved.get("requests_60s", []))
             self._request_events[model] = deque(saved.get("requests", []))
+            if "daily_day" in saved:
+                self._daily_day[model] = str(saved["daily_day"])
+            self._daily_count[model] = int(saved.get("daily_count", len(self._request_events[model])))
             self._next_id = max(self._next_id, int(saved.get("next_id", 0)))
 
     def _save_state(self, model: str) -> None:
-        """Persist current events for `model` when a disk state cache is configured."""
+        """Persist current events, daily counts, and model registry to disk."""
         if self._state_cache is None:
             return
         self._state_cache[f"rl:{model}"] = {
             "tokens": list(self._token_events[model]),
+            "output_tokens": list(self._output_token_events[model]),
+            "requests_60s": list(self._request_60s_events[model]),
             "requests": list(self._request_events[model]),
+            "daily_day": self._daily_day.get(model, ""),
+            "daily_count": self._daily_count.get(model, 0),
+            "reset_policy": self.reset_policy,
             "next_id": self._next_id,
         }
+        tracked = list(self._state_cache.get(_TRACKED_MODELS_KEY, []) or [])
+        if model not in tracked:
+            tracked.append(model)
+            self._state_cache[_TRACKED_MODELS_KEY] = tracked
 
-    def _prune(self, model: str, now: float) -> None:
-        """Drop expired 60-second token entries and 24-hour request entries."""
+    def _prune(self, model: str, now: float) -> bool:
+        """Drop expired 60s window items and prune daily counters per reset policy."""
+        changed = False
         tok_q = self._token_events[model]
         while tok_q and (now - tok_q[0][0]) >= 60.0:
             tok_q.popleft()
-        req_q = self._request_events[model]
-        while req_q and (now - req_q[0]) >= 86400.0:
-            req_q.popleft()
+            changed = True
 
-    def acquire(self, model: str, estimated_tokens: int) -> int:
-        """Reserve token and request capacity, sleeping until TPM capacity is free."""
+        out_q = self._output_token_events[model]
+        while out_q and (now - out_q[0][0]) >= 60.0:
+            out_q.popleft()
+            changed = True
+
+        req60_q = self._request_60s_events[model]
+        while req60_q and (now - req60_q[0]) >= 60.0:
+            req60_q.popleft()
+            changed = True
+
+        if self.reset_policy == "midnight_pacific":
+            cur_day = _pacific_date_str(now)
+            if self._daily_day.get(model) != cur_day:
+                self._daily_day[model] = cur_day
+                self._daily_count[model] = 0
+                self._request_events[model].clear()
+                changed = True
+        else:
+            req_q = self._request_events[model]
+            while req_q and (now - req_q[0]) >= 86400.0:
+                req_q.popleft()
+                changed = True
+            self._daily_count[model] = len(req_q)
+        return changed
+
+    def _daily_used(self, model: str) -> int:
+        """Return requests used in the active daily window for `model`."""
+        if self.reset_policy == "midnight_pacific":
+            return int(self._daily_count.get(model, 0))
+        return len(self._request_events[model])
+
+    @staticmethod
+    def _token_wait_s(
+        q: deque[list[Any]],
+        limit: int,
+        needed: int,
+        now: float,
+    ) -> float:
+        """Compute wait time until enough 60-second window tokens expire."""
+        if limit <= 0 or needed <= 0 or not q:
+            return 0.0
+        used = sum(entry[1] for entry in q)
+        if used + needed <= limit:
+            return 0.0
+        freed = 0
+        target_release = max(1, (used + needed) - limit)
+        release_ts = q[0][0]
+        for ts, tok_count, _eid in q:
+            freed += tok_count
+            release_ts = ts
+            if freed >= target_release:
+                break
+        return max(0.05, (release_ts + 60.0) - now)
+
+    def acquire(
+        self,
+        model: str,
+        estimated_tokens: int,
+        estimated_output_tokens: int = 0,
+    ) -> int:
+        """Reserve RPM/TPM/output-TPM/RPD capacity, sleeping when a 60s window is full."""
         while True:
             wait_s = 0.0
             with self._lock:
@@ -122,66 +242,110 @@ class RateLimiter:
                 self._load_state(model)
                 self._prune(model, now)
 
-                req_q = self._request_events[model]
-                if self.rpd_limit > 0 and len(req_q) >= self.rpd_limit:
+                used_today = self._daily_used(model)
+                if self.rpd_limit > 0 and used_today >= self.rpd_limit:
                     raise RuntimeError(
-                        f"Groq daily request limit reached for '{model}' ({len(req_q)}/{self.rpd_limit} RPD)."
+                        f"Provider daily request limit reached for '{model}' "
+                        f"({used_today}/{self.rpd_limit} RPD, reset={self.reset_policy})."
                     )
+
+                wait_rpm = 0.0
+                req60_q = self._request_60s_events[model]
+                if self.rpm_limit > 0 and len(req60_q) >= self.rpm_limit:
+                    idx = len(req60_q) - self.rpm_limit
+                    wait_rpm = max(0.05, (req60_q[idx] + 60.0) - now)
 
                 tok_q = self._token_events[model]
-                used_tokens = sum(entry[1] for entry in tok_q)
+                wait_tpm = self._token_wait_s(tok_q, self.tpm_limit, estimated_tokens, now)
 
-                if self.tpm_limit <= 0 or used_tokens + estimated_tokens <= self.tpm_limit:
+                out_q = self._output_token_events[model]
+                wait_out = self._token_wait_s(
+                    out_q, self.output_tpm_limit, estimated_output_tokens, now
+                )
+
+                wait_s = max(wait_rpm, wait_tpm, wait_out)
+                if wait_s <= 0.0:
+                    if self.tpm_limit > 0 and not tok_q and estimated_tokens > self.tpm_limit:
+                        logger.warning(
+                            "Single request estimate (%d tokens) exceeds TPM limit (%d) for %s; proceeding.",
+                            estimated_tokens,
+                            self.tpm_limit,
+                            model,
+                        )
                     self._next_id += 1
                     entry_id = self._next_id
                     tok_q.append([now, estimated_tokens, entry_id])
-                    req_q.append(now)
+                    out_q.append([now, max(0, estimated_output_tokens), entry_id])
+                    req60_q.append(now)
+                    if self.reset_policy == "midnight_pacific":
+                        self._daily_day[model] = _pacific_date_str(now)
+                        self._daily_count[model] = used_today + 1
+                    else:
+                        self._request_events[model].append(now)
+                        self._daily_count[model] = len(self._request_events[model])
                     self._save_state(model)
                     return entry_id
 
-                if not tok_q:
-                    logger.warning(
-                        "Single request estimate (%d tokens) exceeds GROQ_TPM_LIMIT (%d) for %s; proceeding.",
-                        estimated_tokens,
-                        self.tpm_limit,
-                        model,
-                    )
-                    self._next_id += 1
-                    entry_id = self._next_id
-                    tok_q.append([now, estimated_tokens, entry_id])
-                    req_q.append(now)
-                    self._save_state(model)
-                    return entry_id
-
-                freed = 0
-                target_release = max(1, (used_tokens + estimated_tokens) - self.tpm_limit)
-                release_ts = tok_q[0][0]
-                for ts, tok_count, _eid in tok_q:
-                    freed += tok_count
-                    release_ts = ts
-                    if freed >= target_release:
-                        break
-                wait_s = max(0.05, (release_ts + 60.0) - now)
                 logger.warning(
-                    "TPM limiter waiting %.2fs for %s (used=%d, need=%d, limit=%d)",
+                    "Rate limiter waiting %.2fs for %s (rpm=%d/%s, tpm=%d/%s, out_tpm=%d/%s)",
                     wait_s,
                     model,
-                    used_tokens,
-                    estimated_tokens,
-                    self.tpm_limit,
+                    len(req60_q),
+                    self.rpm_limit or "unset",
+                    sum(e[1] for e in tok_q),
+                    self.tpm_limit or "unset",
+                    sum(e[1] for e in out_q),
+                    self.output_tpm_limit or "unset",
                 )
 
             self._sleeper(wait_s)
 
-    def update_actual_tokens(self, model: str, entry_id: int, actual_tokens: int) -> None:
-        """Replace the reserved estimate for `entry_id` with actual reported usage."""
+    def update_actual_tokens(
+        self,
+        model: str,
+        entry_id: int,
+        actual_tokens: int,
+        actual_output_tokens: int | None = None,
+    ) -> None:
+        """Replace reserved estimates for `entry_id` with actual reported token usage."""
         with self._lock:
             self._load_state(model)
             for entry in self._token_events[model]:
                 if entry[2] == entry_id:
                     entry[1] = max(0, actual_tokens)
                     break
+            if actual_output_tokens is not None:
+                for entry in self._output_token_events[model]:
+                    if entry[2] == entry_id:
+                        entry[1] = max(0, actual_output_tokens)
+                        break
             self._save_state(model)
+
+    def quota_status(self, model: str, now: float | None = None) -> dict[str, Any]:
+        """Return current daily and 60s quota usage for `model`."""
+        with self._lock:
+            ts = self._clock() if now is None else now
+            self._load_state(model)
+            if self._prune(model, ts):
+                self._save_state(model)
+            used = self._daily_used(model)
+            remaining = max(0, self.rpd_limit - used) if self.rpd_limit > 0 else None
+            if self.reset_policy == "midnight_pacific":
+                next_reset_ts: float | None = _next_pacific_midnight_ts(ts)
+            else:
+                req_q = self._request_events[model]
+                next_reset_ts = (req_q[0] + 86400.0) if req_q else None
+            return {
+                "model": model,
+                "used_today": used,
+                "rpd_limit": self.rpd_limit,
+                "remaining_today": remaining,
+                "rpm_limit": self.rpm_limit,
+                "tpm_limit": self.tpm_limit,
+                "output_tpm_limit": self.output_tpm_limit,
+                "reset_policy": self.reset_policy,
+                "next_reset_ts": next_reset_ts,
+            }
 
 
 class _WaitRetryAfterOrExponential(wait_base):
@@ -247,7 +411,7 @@ def build_cache_key(
 
 _CACHE_LOCK = threading.Lock()
 _CACHES: dict[Path, diskcache.Cache] = {}
-_RATE_LIMITERS: dict[tuple[int, int], RateLimiter] = {}
+_RATE_LIMITERS: dict[tuple[str, int, int, int, int, str, Path], RateLimiter] = {}
 
 
 def get_llm_cache(cache_dir: Path | None = None) -> diskcache.Cache:
@@ -261,20 +425,83 @@ def get_llm_cache(cache_dir: Path | None = None) -> diskcache.Cache:
         return _CACHES[target_dir]
 
 
-def get_rate_limiter(settings: Settings | None = None) -> RateLimiter:
-    """Return a shared disk-backed RateLimiter configured from `Settings`."""
+def get_model_rate_limiter(
+    model_spec: str | None = None,
+    settings: Settings | None = None,
+) -> RateLimiter:
+    """Return a disk-backed RateLimiter scoped to a single model's limits & reset policy."""
     cfg = settings or get_settings()
-    key = (cfg.GROQ_TPM_LIMIT, cfg.GROQ_RPD_LIMIT)
+    target_spec = model_spec or cfg.PIPELINE_MODEL
+    provider, model_id = parse_model_spec(target_spec)
+    canonical = f"{provider}:{model_id}"
+    limits = cfg.get_model_rate_limits(canonical)
+    reset_policy: Literal["rolling_24h", "midnight_pacific"] = (
+        "midnight_pacific" if provider == "gemini" else "rolling_24h"
+    )
+    rl_dir = cfg.CACHE_DIR / "ratelimit"
+    key = (
+        canonical,
+        limits["rpm"],
+        limits["tpm"],
+        limits["output_tpm"],
+        limits["rpd"],
+        reset_policy,
+        rl_dir,
+    )
     with _CACHE_LOCK:
         if key not in _RATE_LIMITERS:
-            rl_dir = cfg.CACHE_DIR / "ratelimit"
             rl_dir.mkdir(parents=True, exist_ok=True)
             _RATE_LIMITERS[key] = RateLimiter(
-                tpm_limit=cfg.GROQ_TPM_LIMIT,
-                rpd_limit=cfg.GROQ_RPD_LIMIT,
+                tpm_limit=limits["tpm"],
+                rpd_limit=limits["rpd"],
+                rpm_limit=limits["rpm"],
+                output_tpm_limit=limits["output_tpm"],
+                reset_policy=reset_policy,
                 state_cache=diskcache.Cache(str(rl_dir)),
             )
         return _RATE_LIMITERS[key]
+
+
+def get_rate_limiter(
+    settings: Settings | None = None,
+    model: str | None = None,
+) -> RateLimiter:
+    """Backward-compatible helper returning the per-model limiter for `model` or PIPELINE_MODEL."""
+    return get_model_rate_limiter(model_spec=model, settings=settings)
+
+
+def list_quota_statuses(
+    settings: Settings | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Return daily quota status dicts for configured pipeline/judge and tracked models."""
+    cfg = settings or get_settings()
+    rl_dir = cfg.CACHE_DIR / "ratelimit"
+    tracked: list[str] = []
+    if rl_dir.exists():
+        state_cache = diskcache.Cache(str(rl_dir))
+        tracked = list(state_cache.get(_TRACKED_MODELS_KEY, []) or [])
+
+    role_map: dict[str, str] = {}
+    pipe_canon = canonical_model_name(cfg.PIPELINE_MODEL)
+    judge_canon = canonical_model_name(cfg.JUDGE_MODEL)
+    role_map[pipe_canon] = "pipeline"
+    role_map[judge_canon] = "judge" if pipe_canon != judge_canon else "pipeline+judge"
+
+    ordered: list[str] = [pipe_canon]
+    if judge_canon not in ordered:
+        ordered.append(judge_canon)
+    for m in tracked:
+        if m not in ordered:
+            ordered.append(m)
+
+    rows: list[dict[str, Any]] = []
+    for m in ordered:
+        lim = get_model_rate_limiter(m, cfg)
+        status = lim.quota_status(m, now=now)
+        status["role"] = role_map.get(m, "tracked")
+        rows.append(status)
+    return rows
 
 
 def get_groq_client(settings: Settings | None = None) -> Groq:
@@ -285,6 +512,14 @@ def get_groq_client(settings: Settings | None = None) -> Groq:
     return Groq(api_key=cfg.GROQ_API_KEY)
 
 
+def get_gemini_client(settings: Settings | None = None) -> genai.Client:
+    """Create a Google GenAI client using `GEMINI_API_KEY` from `Settings`."""
+    cfg = settings or get_settings()
+    if not cfg.GEMINI_API_KEY.strip():
+        raise RuntimeError("GEMINI_API_KEY is missing in .env")
+    return genai.Client(api_key=cfg.GEMINI_API_KEY)
+
+
 def _resolve_model_params(
     role: Literal["pipeline", "judge"],
     settings: Settings,
@@ -292,7 +527,7 @@ def _resolve_model_params(
     max_completion_tokens: int | None,
     reasoning_effort: str | None,
 ) -> tuple[str, int, str]:
-    """Resolve `(model, max_completion_tokens, reasoning_effort)` by role from config."""
+    """Resolve `(model_spec, max_completion_tokens, reasoning_effort)` by role from config."""
     if role == "judge":
         resolved_model = model or settings.JUDGE_MODEL
         resolved_max = max_completion_tokens or settings.JUDGE_MAX_COMPLETION_TOKENS
@@ -305,9 +540,10 @@ def _resolve_model_params(
 
 
 def _call_groq_raw(
-    client: Groq,
+    client: Any,
     limiter: RateLimiter,
-    model: str,
+    model_id: str,
+    rate_limit_key: str,
     messages: list[dict[str, str]],
     max_completion_tokens: int,
     reasoning_effort: str,
@@ -320,34 +556,38 @@ def _call_groq_raw(
     estimated_total = prompt_est + max_completion_tokens
 
     kwargs: dict[str, Any] = {
-        "model": model,
+        "model": model_id,
         "messages": messages,
         "max_completion_tokens": max_completion_tokens,
         "temperature": temperature,
         "reasoning_effort": reasoning_effort,
     }
-    if "qwen" in model.lower() and reasoning_effort != "none":
+    if "qwen" in model_id.lower() and reasoning_effort != "none":
         kwargs["reasoning_format"] = "hidden"
     if response_format is not None:
         kwargs["response_format"] = response_format
 
     @retry(
-        retry=retry_if_exception_type(_RETRYABLE_EXCEPTIONS),
+        retry=retry_if_exception(_is_retryable_error),
         wait=_WaitRetryAfterOrExponential(min_wait=1.0, max_wait=60.0),
         stop=stop_after_attempt(5),
         reraise=True,
     )
     def _invoke() -> Any:
-        entry_id = limiter.acquire(model, estimated_total)
+        entry_id = limiter.acquire(
+            rate_limit_key,
+            estimated_total,
+            estimated_output_tokens=max_completion_tokens,
+        )
         try:
             resp = client.chat.completions.create(**kwargs)
         except Exception:
-            limiter.update_actual_tokens(model, entry_id, 0)
+            limiter.update_actual_tokens(rate_limit_key, entry_id, 0, 0)
             raise
         usage = getattr(resp, "usage", None)
         p_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
         c_tok = int(getattr(usage, "completion_tokens", 0) or 0)
-        limiter.update_actual_tokens(model, entry_id, p_tok + c_tok)
+        limiter.update_actual_tokens(rate_limit_key, entry_id, p_tok + c_tok, c_tok)
         return resp
 
     t0 = time.perf_counter()
@@ -365,10 +605,199 @@ def _call_groq_raw(
     if not cleaned:
         finish_reason = getattr(resp.choices[0], "finish_reason", "unknown")
         raise RuntimeError(
-            f"Empty completion from '{model}' (finish_reason={finish_reason}, "
+            f"Empty completion from '{model_id}' (finish_reason={finish_reason}, "
             f"completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens})"
         )
     return cleaned, prompt_tokens, completion_tokens, reasoning_tokens, elapsed
+
+
+def _build_gemini_thinking_config(
+    model_id: str,
+    reasoning_effort: str,
+) -> genai_types.ThinkingConfig | None:
+    """Map reasoning effort to Google GenAI `ThinkingConfig` where supported."""
+    low_id = model_id.lower()
+    if "gemma" in low_id or reasoning_effort == "default":
+        return None
+    if "gemini-2.5" in low_id:
+        if reasoning_effort == "none" and "pro" not in low_id:
+            return genai_types.ThinkingConfig(thinking_budget=0, include_thoughts=False)
+        return genai_types.ThinkingConfig(include_thoughts=False)
+    effort_map = {
+        "none": genai_types.ThinkingLevel.MINIMAL,
+        "low": genai_types.ThinkingLevel.LOW,
+        "medium": genai_types.ThinkingLevel.MEDIUM,
+        "high": genai_types.ThinkingLevel.HIGH,
+    }
+    level = effort_map.get(reasoning_effort)
+    if level is not None:
+        return genai_types.ThinkingConfig(thinking_level=level, include_thoughts=False)
+    return genai_types.ThinkingConfig(include_thoughts=False)
+
+
+def _extract_gemini_text(resp: Any) -> str:
+    """Extract non-thought text from a Google GenAI response."""
+    candidates = getattr(resp, "candidates", None) or []
+    parts_text: list[str] = []
+    if candidates:
+        content = getattr(candidates[0], "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            if getattr(part, "thought", False):
+                continue
+            txt = getattr(part, "text", None)
+            if txt:
+                parts_text.append(str(txt))
+    joined = "".join(parts_text).strip()
+    if not joined:
+        joined = str(getattr(resp, "text", None) or "")
+    return strip_reasoning(joined)
+
+
+def _call_gemini_raw(
+    client: Any,
+    limiter: RateLimiter,
+    model_id: str,
+    rate_limit_key: str,
+    messages: list[dict[str, str]],
+    max_completion_tokens: int,
+    reasoning_effort: str,
+    temperature: float,
+    json_mode: bool = False,
+    encoding_name: str = "cl100k_base",
+) -> tuple[str, int, int, int, float]:
+    """Execute one rate-limited, retried Gemini `generate_content` call."""
+    prompt_est = estimate_messages_tokens(messages, encoding_name=encoding_name)
+    estimated_total = prompt_est + max_completion_tokens
+
+    sys_parts = [m["content"] for m in messages if m.get("role") == "system" and m.get("content")]
+    system_instruction = "\n\n".join(sys_parts) if sys_parts else None
+
+    contents: list[genai_types.Content] = []
+    for m in messages:
+        role = m.get("role", "user")
+        if role == "system":
+            continue
+        gem_role = "model" if role == "assistant" else "user"
+        contents.append(
+            genai_types.Content(
+                role=gem_role,
+                parts=[genai_types.Part.from_text(text=m.get("content", ""))],
+            )
+        )
+
+    if "gemma" in model_id.lower() and system_instruction and contents:
+        first_txt = contents[0].parts[0].text if contents[0].parts else ""
+        contents[0] = genai_types.Content(
+            role=contents[0].role,
+            parts=[genai_types.Part.from_text(text=f"{system_instruction}\n\n{first_txt}")],
+        )
+        system_instruction = None
+
+    cfg_kwargs: dict[str, Any] = {
+        "temperature": temperature,
+        "max_output_tokens": max_completion_tokens,
+    }
+    if system_instruction:
+        cfg_kwargs["system_instruction"] = system_instruction
+    if json_mode:
+        cfg_kwargs["response_mime_type"] = "application/json"
+    thinking_cfg = _build_gemini_thinking_config(model_id, reasoning_effort)
+    if thinking_cfg is not None:
+        cfg_kwargs["thinking_config"] = thinking_cfg
+
+    gen_config = genai_types.GenerateContentConfig(**cfg_kwargs)
+
+    @retry(
+        retry=retry_if_exception(_is_retryable_error),
+        wait=_WaitRetryAfterOrExponential(min_wait=1.0, max_wait=60.0),
+        stop=stop_after_attempt(5),
+        reraise=True,
+    )
+    def _invoke() -> Any:
+        entry_id = limiter.acquire(
+            rate_limit_key,
+            estimated_total,
+            estimated_output_tokens=max_completion_tokens,
+        )
+        try:
+            resp = client.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=gen_config,
+            )
+        except Exception:
+            limiter.update_actual_tokens(rate_limit_key, entry_id, 0, 0)
+            raise
+        usage = getattr(resp, "usage_metadata", None)
+        p_tok = int(getattr(usage, "prompt_token_count", 0) or 0)
+        c_tok = int(getattr(usage, "candidates_token_count", 0) or 0)
+        t_tok = int(getattr(usage, "thoughts_token_count", 0) or 0)
+        out_tok = c_tok + t_tok
+        limiter.update_actual_tokens(rate_limit_key, entry_id, p_tok + out_tok, out_tok)
+        return resp
+
+    t0 = time.perf_counter()
+    resp = _invoke()
+    elapsed = time.perf_counter() - t0
+
+    usage = getattr(resp, "usage_metadata", None)
+    prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+    completion_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+    reasoning_tokens = int(getattr(usage, "thoughts_token_count", 0) or 0)
+
+    cleaned = _extract_gemini_text(resp)
+    if not cleaned:
+        raise RuntimeError(
+            f"Empty completion from '{model_id}' "
+            f"(completion_tokens={completion_tokens}, reasoning_tokens={reasoning_tokens})"
+        )
+    return cleaned, prompt_tokens, completion_tokens, reasoning_tokens, elapsed
+
+
+def _dispatch_raw(
+    *,
+    provider: Literal["groq", "gemini"],
+    model_id: str,
+    rate_limit_key: str,
+    cfg: Settings,
+    limiter: RateLimiter,
+    client: Any | None,
+    messages: list[dict[str, str]],
+    max_completion_tokens: int,
+    reasoning_effort: str,
+    temperature: float,
+    json_mode: bool,
+) -> tuple[str, int, int, int, float]:
+    """Dispatch raw LLM call to Groq or Gemini using shared limiter."""
+    if provider == "gemini":
+        gem_client = client or get_gemini_client(cfg)
+        return _call_gemini_raw(
+            client=gem_client,
+            limiter=limiter,
+            model_id=model_id,
+            rate_limit_key=rate_limit_key,
+            messages=messages,
+            max_completion_tokens=max_completion_tokens,
+            reasoning_effort=reasoning_effort,
+            temperature=temperature,
+            json_mode=json_mode,
+            encoding_name=cfg.TIKTOKEN_ENCODING,
+        )
+
+    groq_client = client or get_groq_client(cfg)
+    return _call_groq_raw(
+        client=groq_client,
+        limiter=limiter,
+        model_id=model_id,
+        rate_limit_key=rate_limit_key,
+        messages=messages,
+        max_completion_tokens=max_completion_tokens,
+        reasoning_effort=reasoning_effort,
+        temperature=temperature,
+        response_format={"type": "json_object"} if json_mode else None,
+        encoding_name=cfg.TIKTOKEN_ENCODING,
+    )
 
 
 def complete_text(
@@ -382,14 +811,17 @@ def complete_text(
     use_cache: bool = True,
     settings: Settings | None = None,
     cache: diskcache.Cache | None = None,
-    client: Groq | None = None,
+    client: Any | None = None,
     limiter: RateLimiter | None = None,
 ) -> LLMResult:
-    """Run a plain-text Groq completion with disk caching, backoff, and TPM limiting."""
+    """Run a plain-text completion (Groq or Gemini) with caching, backoff, and per-model quota limiting."""
     cfg = settings or get_settings()
     resolved_model, resolved_max, resolved_effort = _resolve_model_params(
         role, cfg, model, max_completion_tokens, reasoning_effort
     )
+    provider, model_id = parse_model_spec(resolved_model)
+    canonical = f"{provider}:{model_id}"
+
     params = {
         "temperature": temperature,
         "max_completion_tokens": resolved_max,
@@ -397,14 +829,14 @@ def complete_text(
         "mode": "text",
     }
     cache_store = cache if cache is not None else get_llm_cache(cfg.CACHE_DIR)
-    key = build_cache_key(resolved_model, messages, params)
+    key = build_cache_key(canonical, messages, params)
 
     if use_cache and key in cache_store:
         cached = cache_store[key]
-        logger.info("LLM cache HIT (model=%s, key=%s)", resolved_model, key[:10])
+        logger.info("LLM cache HIT (model=%s, key=%s)", canonical, key[:10])
         return LLMResult(
             content=cached["content"],
-            model=resolved_model,
+            model=canonical,
             latency_s=0.0,
             prompt_tokens=cached["prompt_tokens"],
             completion_tokens=cached["completion_tokens"],
@@ -412,18 +844,19 @@ def complete_text(
             cache_hit=True,
         )
 
-    groq_client = client or get_groq_client(cfg)
-    rate_limiter = limiter or get_rate_limiter(cfg)
-    content, p_tok, c_tok, r_tok, elapsed = _call_groq_raw(
-        client=groq_client,
+    rate_limiter = limiter or get_model_rate_limiter(canonical, cfg)
+    content, p_tok, c_tok, r_tok, elapsed = _dispatch_raw(
+        provider=provider,
+        model_id=model_id,
+        rate_limit_key=canonical,
+        cfg=cfg,
         limiter=rate_limiter,
-        model=resolved_model,
+        client=client,
         messages=messages,
         max_completion_tokens=resolved_max,
         reasoning_effort=resolved_effort,
         temperature=temperature,
-        response_format=None,
-        encoding_name=cfg.TIKTOKEN_ENCODING,
+        json_mode=False,
     )
 
     if use_cache:
@@ -436,7 +869,7 @@ def complete_text(
 
     return LLMResult(
         content=content,
-        model=resolved_model,
+        model=canonical,
         latency_s=round(elapsed, 4),
         prompt_tokens=p_tok,
         completion_tokens=c_tok,
@@ -457,14 +890,17 @@ def complete_structured(
     use_cache: bool = True,
     settings: Settings | None = None,
     cache: diskcache.Cache | None = None,
-    client: Groq | None = None,
+    client: Any | None = None,
     limiter: RateLimiter | None = None,
 ) -> StructuredLLMResult[T]:
-    """Run a JSON completion validated against `response_model` with 1 repair retry."""
+    """Run a JSON completion (Groq or Gemini) validated against `response_model` with 1 repair retry."""
     cfg = settings or get_settings()
     resolved_model, resolved_max, resolved_effort = _resolve_model_params(
         role, cfg, model, max_completion_tokens, reasoning_effort
     )
+    provider, model_id = parse_model_spec(resolved_model)
+    canonical = f"{provider}:{model_id}"
+
     schema = response_model.model_json_schema()
     params = {
         "temperature": temperature,
@@ -474,16 +910,16 @@ def complete_structured(
         "schema": schema,
     }
     cache_store = cache if cache is not None else get_llm_cache(cfg.CACHE_DIR)
-    key = build_cache_key(resolved_model, messages, params)
+    key = build_cache_key(canonical, messages, params)
 
     if use_cache and key in cache_store:
         cached = cache_store[key]
-        logger.info("LLM structured cache HIT (model=%s, key=%s)", resolved_model, key[:10])
+        logger.info("LLM structured cache HIT (model=%s, key=%s)", canonical, key[:10])
         parsed = response_model.model_validate(cached["parsed"])
         return StructuredLLMResult(
             parsed=parsed,
             raw_content=cached["raw_content"],
-            model=resolved_model,
+            model=canonical,
             latency_s=0.0,
             prompt_tokens=cached["prompt_tokens"],
             completion_tokens=cached["completion_tokens"],
@@ -491,8 +927,7 @@ def complete_structured(
             cache_hit=True,
         )
 
-    groq_client = client or get_groq_client(cfg)
-    rate_limiter = limiter or get_rate_limiter(cfg)
+    rate_limiter = limiter or get_model_rate_limiter(canonical, cfg)
 
     schema_instruction = (
         f"Respond ONLY with a valid JSON object matching this JSON Schema:\n"
@@ -507,16 +942,18 @@ def complete_structured(
     else:
         augmented.insert(0, {"role": "system", "content": schema_instruction})
 
-    raw_text, p_tok, c_tok, r_tok, elapsed = _call_groq_raw(
-        client=groq_client,
+    raw_text, p_tok, c_tok, r_tok, elapsed = _dispatch_raw(
+        provider=provider,
+        model_id=model_id,
+        rate_limit_key=canonical,
+        cfg=cfg,
         limiter=rate_limiter,
-        model=resolved_model,
+        client=client,
         messages=augmented,
         max_completion_tokens=resolved_max,
         reasoning_effort=resolved_effort,
         temperature=temperature,
-        response_format={"type": "json_object"},
-        encoding_name=cfg.TIKTOKEN_ENCODING,
+        json_mode=True,
     )
 
     try:
@@ -536,16 +973,18 @@ def complete_structured(
                 ),
             },
         ]
-        raw_text, p2, c2, r2, e2 = _call_groq_raw(
-            client=groq_client,
+        raw_text, p2, c2, r2, e2 = _dispatch_raw(
+            provider=provider,
+            model_id=model_id,
+            rate_limit_key=canonical,
+            cfg=cfg,
             limiter=rate_limiter,
-            model=resolved_model,
+            client=client,
             messages=repair_messages,
             max_completion_tokens=resolved_max,
             reasoning_effort=resolved_effort,
             temperature=temperature,
-            response_format={"type": "json_object"},
-            encoding_name=cfg.TIKTOKEN_ENCODING,
+            json_mode=True,
         )
         p_tok += p2
         c_tok += c2
@@ -565,7 +1004,7 @@ def complete_structured(
     return StructuredLLMResult(
         parsed=parsed,
         raw_content=raw_text,
-        model=resolved_model,
+        model=canonical,
         latency_s=round(elapsed, 4),
         prompt_tokens=p_tok,
         completion_tokens=c_tok,

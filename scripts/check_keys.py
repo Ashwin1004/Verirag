@@ -14,7 +14,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from backend.app.config import Settings, get_settings  # noqa: E402
+from backend.app.config import Settings, get_settings, parse_model_spec  # noqa: E402
 
 console = Console()
 
@@ -24,6 +24,7 @@ def _sanitize_error(err: Exception, settings: Settings) -> str:
     msg = f"{type(err).__name__}: {err}"
     secrets = [
         settings.GROQ_API_KEY,
+        settings.GEMINI_API_KEY,
         settings.PINECONE_API_KEY,
         settings.TAVILY_API_KEY,
         settings.COHERE_API_KEY,
@@ -47,8 +48,8 @@ def check_groq(settings: Settings) -> tuple[bool, str, list[str]]:
     models_resp = client.models.list()
     model_ids = sorted(m.id for m in models_resp.data if getattr(m, "id", None))
 
-    chat_model = settings.PIPELINE_MODEL
-    if model_ids and chat_model not in model_ids:
+    _, chat_model = parse_model_spec(settings.PIPELINE_MODEL)
+    if parse_model_spec(settings.PIPELINE_MODEL)[0] != "groq" or (model_ids and chat_model not in model_ids):
         preferred = [m for m in model_ids if "gpt-oss" in m.lower() or "llama" in m.lower()]
         chat_model = (preferred or model_ids)[0]
 
@@ -86,7 +87,10 @@ def _strip_reasoning(text: str) -> str:
 
 
 def check_groq_judge(settings: Settings) -> tuple[bool, str, dict[str, str]]:
-    """Run a strict-JSON smoke test on JUDGE_MODEL and capture rate-limit headers."""
+    """Run a strict-JSON smoke test on JUDGE_MODEL (when Groq) and capture rate-limit headers."""
+    j_provider, j_model = parse_model_spec(settings.JUDGE_MODEL)
+    if j_provider != "groq":
+        return True, f"Skipped Groq judge (JUDGE_MODEL={settings.JUDGE_MODEL})", {}
     if not settings.GROQ_API_KEY.strip():
         return False, "GROQ_API_KEY is missing in .env", {}
 
@@ -94,7 +98,7 @@ def check_groq_judge(settings: Settings) -> tuple[bool, str, dict[str, str]]:
 
     client = Groq(api_key=settings.GROQ_API_KEY)
     kwargs: dict[str, object] = {
-        "model": settings.JUDGE_MODEL,
+        "model": j_model,
         "messages": [
             {
                 "role": "system",
@@ -143,9 +147,82 @@ def check_groq_judge(settings: Settings) -> tuple[bool, str, dict[str, str]]:
 
     return (
         True,
-        f"JSON OK via '{settings.JUDGE_MODEL}' (verdict={parsed['verdict']}, reason='{str(parsed['reason'])[:50]}')",
+        f"JSON OK via '{j_model}' (verdict={parsed['verdict']}, reason='{str(parsed['reason'])[:50]}')",
         headers,
     )
+
+
+def check_gemini(settings: Settings) -> tuple[bool, str, list[str]]:
+    """List Gemini text-generation models and run one tiny real generate_content call."""
+    if not settings.GEMINI_API_KEY.strip():
+        return False, "GEMINI_API_KEY is missing in .env", []
+
+    from google import genai
+    from google.genai import errors as genai_errors
+    from google.genai import types
+
+    client = genai.Client(api_key=settings.GEMINI_API_KEY)
+    text_models: list[str] = []
+    for m in client.models.list():
+        actions = [a.lower() for a in (getattr(m, "supported_actions", None) or [])]
+        if actions and "generatecontent" not in actions:
+            continue
+        name = str(getattr(m, "name", "") or "")
+        if name.startswith("models/"):
+            name = name.split("/", 1)[1]
+        low = name.lower()
+        if name and not any(x in low for x in ("embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use")):
+            text_models.append(name)
+    text_models = sorted(set(text_models))
+
+    j_provider, j_model = parse_model_spec(settings.JUDGE_MODEL)
+    candidates: list[str] = []
+    if j_provider == "gemini" and j_model:
+        candidates.append(j_model)
+    # Prefer current-generation Flash / Flash-Lite / Gemma models (avoid probing deprecated 2.5 first)
+    for pref in (
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemma-4-31b-it",
+        "gemini-2.5-flash-lite",
+    ):
+        if pref in text_models and pref not in candidates:
+            candidates.append(pref)
+    for m in text_models:
+        if "flash" in m.lower() and m not in candidates:
+            candidates.append(m)
+    if not candidates and text_models:
+        candidates.append(text_models[0])
+
+    errors_seen: list[str] = []
+    for probe_model in candidates[:5]:
+        try:
+            resp = client.models.generate_content(
+                model=probe_model,
+                contents="Reply with: VeriRAG Gemini check successful.",
+                config=types.GenerateContentConfig(temperature=0, max_output_tokens=512),
+            )
+            reply = _strip_reasoning(str(getattr(resp, "text", None) or ""))
+            if reply:
+                return (
+                    True,
+                    f"Chat OK via '{probe_model}' (reply='{reply[:40]}', {len(text_models)} text-gen models)",
+                    text_models,
+                )
+            errors_seen.append(f"{probe_model}: empty reply")
+        except genai_errors.APIError as exc:
+            code = getattr(exc, "code", None)
+            errors_seen.append(f"{probe_model}: {code}")
+            if code in (404, 429):
+                continue
+            return False, _sanitize_error(exc, settings), text_models
+        except Exception as exc:
+            return False, _sanitize_error(exc, settings), text_models
+
+    return False, f"Failed probes ({'; '.join(errors_seen)})", text_models
 
 
 def check_pinecone(settings: Settings) -> tuple[bool, str]:
@@ -223,36 +300,51 @@ def check_langfuse(settings: Settings) -> tuple[bool, str]:
 
 def main() -> int:
     """Execute health checks for all external services and print summary."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Verify external VeriRAG service credentials")
+    parser.add_argument("--gemini-only", action="store_true", help="Only run the Gemini check")
+    args = parser.parse_args()
+
     settings = get_settings()
 
     results: list[tuple[str, bool, str]] = []
     groq_models: list[str] = []
+    gemini_models: list[str] = []
     judge_headers: dict[str, str] = {}
 
-    try:
-        ok, reason, groq_models = check_groq(settings)
-        results.append(("Groq (Pipeline)", ok, reason))
-    except Exception as exc:
-        results.append(("Groq (Pipeline)", False, _sanitize_error(exc, settings)))
-
-    try:
-        ok, reason, judge_headers = check_groq_judge(settings)
-        results.append(("Groq (Judge)", ok, reason))
-    except Exception as exc:
-        results.append(("Groq (Judge)", False, _sanitize_error(exc, settings)))
-
-    checks = [
-        ("Pinecone", check_pinecone),
-        ("Tavily", check_tavily),
-        ("Cohere", check_cohere),
-        ("Langfuse", check_langfuse),
-    ]
-    for name, fn in checks:
+    if not args.gemini_only:
         try:
-            ok, reason = fn(settings)
-            results.append((name, ok, reason))
+            ok, reason, groq_models = check_groq(settings)
+            results.append(("Groq (Pipeline)", ok, reason))
         except Exception as exc:
-            results.append((name, False, _sanitize_error(exc, settings)))
+            results.append(("Groq (Pipeline)", False, _sanitize_error(exc, settings)))
+
+        try:
+            ok, reason, judge_headers = check_groq_judge(settings)
+            results.append(("Groq (Judge)", ok, reason))
+        except Exception as exc:
+            results.append(("Groq (Judge)", False, _sanitize_error(exc, settings)))
+
+    try:
+        ok, reason, gemini_models = check_gemini(settings)
+        results.append(("Gemini", ok, reason))
+    except Exception as exc:
+        results.append(("Gemini", False, _sanitize_error(exc, settings)))
+
+    if not args.gemini_only:
+        checks = [
+            ("Pinecone", check_pinecone),
+            ("Tavily", check_tavily),
+            ("Cohere", check_cohere),
+            ("Langfuse", check_langfuse),
+        ]
+        for name, fn in checks:
+            try:
+                ok, reason = fn(settings)
+                results.append((name, ok, reason))
+            except Exception as exc:
+                results.append((name, False, _sanitize_error(exc, settings)))
 
     table = Table(title="VeriRAG Service Connectivity Check")
     table.add_column("Service", style="bold")
@@ -276,6 +368,11 @@ def main() -> int:
     if groq_models:
         console.print(f"\n[bold]All Available Groq Model IDs ({len(groq_models)}):[/bold]")
         for model_id in groq_models:
+            console.print(f"  - {model_id}")
+
+    if gemini_models:
+        console.print(f"\n[bold]Available Gemini Text-Generation Model IDs ({len(gemini_models)}):[/bold]")
+        for model_id in gemini_models:
             console.print(f"  - {model_id}")
 
     return 0 if all_passed else 1

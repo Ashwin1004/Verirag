@@ -2,6 +2,8 @@ langgraph
 langchain
 langchain-groq
 groq
+google-genai
+tzdata
 pinecone
 fastembed
 rank-bm25

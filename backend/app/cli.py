@@ -13,6 +13,7 @@ from rich.text import Text
 
 from backend.app.baseline import answer as baseline_answer
 from backend.app.baseline import format_citation_label
+from backend.app.llm import list_quota_statuses
 
 console = Console()
 
@@ -49,6 +50,37 @@ def _print_result(question: str, mode: str, result: dict[str, Any]) -> None:
     console.print(stats_table)
 
 
+def _print_quota_table() -> None:
+    """Render per-model daily quota usage and remaining counts."""
+    statuses = list_quota_statuses()
+    tbl = Table(title="VeriRAG Per-Model Quota Status")
+    tbl.add_column("Model", style="bold")
+    tbl.add_column("Role")
+    tbl.add_column("Used Today", justify="right")
+    tbl.add_column("RPD Limit", justify="right")
+    tbl.add_column("Remaining Today", justify="right")
+    tbl.add_column("RPM / TPM / Out-TPM")
+    tbl.add_column("Reset Policy")
+
+    for st in statuses:
+        rpd = st["rpd_limit"]
+        rpd_str = str(rpd) if rpd > 0 else "unset"
+        rem_str = str(st["remaining_today"]) if st["remaining_today"] is not None else "unset"
+        rpm_str = str(st["rpm_limit"]) if st["rpm_limit"] > 0 else "unset"
+        tpm_str = str(st["tpm_limit"]) if st["tpm_limit"] > 0 else "unset"
+        out_str = str(st["output_tpm_limit"]) if st["output_tpm_limit"] > 0 else "unset"
+        tbl.add_row(
+            st["model"],
+            st.get("role", ""),
+            str(st["used_today"]),
+            rpd_str,
+            rem_str,
+            f"{rpm_str} / {tpm_str} / {out_str}",
+            st["reset_policy"],
+        )
+    console.print(tbl)
+
+
 def main() -> int:
     """Parse CLI arguments and run the requested VeriRAG mode."""
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
@@ -67,12 +99,17 @@ def main() -> int:
     )
     ask_parser.add_argument("--no-cache", action="store_true", help="Bypass LLM disk cache")
 
+    subparsers.add_parser("quota", help="Show requests used and remaining today per model")
+
     args = parser.parse_args()
     if args.command == "ask":
         if args.mode == "baseline":
             res = baseline_answer(args.question, use_cache=not args.no_cache)
             _print_result(args.question, args.mode, res)
             return 0
+    if args.command == "quota":
+        _print_quota_table()
+        return 0
 
     return 1
 

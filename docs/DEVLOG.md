@@ -80,6 +80,26 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - Ran 5 CLI questions back-to-back + cache repeat: TPM limiter waited cleanly twice (`48.86s` and `48.49s`) without 429 errors; repeated entropy query hit disk cache (`Cache: HIT`, `2.589s`).
   - Observed baseline weaknesses: (1) bypassed `[n]` citation markers on Hamming bound and Playfair cipher, (2) injected ungrounded parametric knowledge on Playfair details, (3) answered `"The capital of France is Paris."` from parametric memory instead of refusing/routing when context lacked it, and (4) declined Kyber without a web-search fallback.
 
+## Phase 3b — Human-Verified Evaluation Dataset & Review Tooling
+- **What was built**:
+  - Draft generation (`evals/generate_draft.py`), evaluation dataset/splitter (`evals/dataset.py`), metric/judge scorer (`evals/metrics.py`), resumable runner (`evals/run_eval.py`), and judge audit scripts (`evals/judge_audit.py`, `evals/judge_agreement.py`).
+  - Deterministic auto-triage (`evals/triage.py`), evidence report (`evals/spot_check_report.py`), and human terminal review CLIs (`evals/review_cli.py`, `evals/spot_check_cli.py`) with two spot-check gates and `--apply-spot-check-2`.
+- **Verification & Data Audit**:
+  - Accepted 10 authoritative `web` rows and 10 `unanswerable` rows (5 invented concepts, 2 false premises, 3 whole-book-verified near-misses; rejecting `unans_024` after whole-book search caught `dfree = 5` on `pp.318-319` and `unans_025` for `5.3 dB` on `pp.365-367`).
+  - First book spot-check (`15` rows): `13/15` ok (`book_059` dropped because evidence literally wrote `"like"` instead of `"unlike"`; `book_019` dropped because evidence depended on garbled equation `3.33` and did not directly answer the question).
+  - Second human-only spot-check (`12` remaining book rows): first-pass `5 ok, 7 bad`, reversed `book_013` and `book_058` upon re-reading (`7 ok, 5 bad` final), recorded full audit trail in `evals/review_meta.json`.
+  - Final verified `evals/dataset.jsonl`: **40 questions** (`12` `dev`, `28` `test`) — `20 book` (`6 dev / 14 test`), `10 web` (`3 dev / 7 test`), `10 unanswerable` (`3 dev / 7 test`).
+
+## Phase 3c — Multi-Provider LLM (Groq + Gemini) & Per-Model Quota Tracking
+- **What was built**:
+  - Added `GEMINI_API_KEY` support and per-model configurable rate-limit fields (`GROQ_*`, `GEMINI_*`, and `MODEL_RATE_LIMITS` overrides) in `backend/app/config.py` with `parse_model_spec()` (`groq:...` / `gemini:...`).
+  - Extended `backend/app/llm.py` with Google GenAI (`google-genai`) provider dispatch, thought-token/fence stripping, structured JSON repair retries for both providers, `RateLimiter` enforcing per-model `RPM`, `TPM`, `output-TPM`, and `RPD` persisted to `.diskcache/ratelimit/` with `rolling_24h` reset (Groq) and `midnight_pacific` (`America/Los_Angeles` via `tzdata`) reset (Gemini).
+  - Added `python -m backend.app.cli quota`, Gemini verification in `scripts/check_keys.py`, and `evals/estimate_budget.py`.
+- **Notes / Quirks observed**:
+  - Windows Python 3.11 required installing `tzdata` so `ZoneInfo("America/Los_Angeles")` resolves cleanly.
+  - On live Gemini verification (`check_keys.py --gemini-only`), `gemini-2.5-flash` returned `404 NOT_FOUND` (unavailable to new users) and `gemini-2.5-flash-lite` returned `429` (`limit: 0`), while `gemini-3.7-flash` passed cleanly — and truncated a `max_output_tokens=64` reply because Gemini 3 models use thinking tokens by default (so `JUDGE_MAX_COMPLETION_TOKENS >= 512` + `ThinkingConfig` mapping is required).
+
+
 
 
 

@@ -21,6 +21,7 @@ class Settings(BaseSettings):
 
     # Secrets / external service credentials
     GROQ_API_KEY: str = Field(default="", repr=False)
+    GEMINI_API_KEY: str = Field(default="", repr=False)
     PINECONE_API_KEY: str = Field(default="", repr=False)
     PINECONE_INDEX: str = ""
     TAVILY_API_KEY: str = Field(default="", repr=False)
@@ -29,7 +30,7 @@ class Settings(BaseSettings):
     LANGFUSE_SECRET_KEY: str = Field(default="", repr=False)
     LANGFUSE_HOST: str = "https://cloud.langfuse.com"
 
-    # Models
+    # Models (prefix with 'groq:' or 'gemini:', e.g. 'gemini:gemini-2.5-flash')
     PIPELINE_MODEL: str = "openai/gpt-oss-20b"
     PIPELINE_REASONING_EFFORT: Literal["low", "medium", "high"] = "low"
     PIPELINE_MAX_COMPLETION_TOKENS: int = 1024
@@ -38,9 +39,22 @@ class Settings(BaseSettings):
     JUDGE_MAX_COMPLETION_TOKENS: int = 512
     EMBEDDING_MODEL: str = "BAAI/bge-small-en-v1.5"
 
-    # Groq rate limits & pricing estimates (USD per 1M tokens)
+    # Groq rate limits (verified from x-ratelimit-* headers: 8000 TPM, 100 RPD; RPM=0 means unset)
+    GROQ_RPM_LIMIT: int = 0
     GROQ_TPM_LIMIT: int = 8000
+    GROQ_OUTPUT_TPM_LIMIT: int = 0
     GROQ_RPD_LIMIT: int = 100
+
+    # Gemini free-tier rate limits — FILL IN exact values from your Google AI Studio rate-limit page (0 = unset)
+    GEMINI_RPM_LIMIT: int = 0
+    GEMINI_TPM_LIMIT: int = 0
+    GEMINI_OUTPUT_TPM_LIMIT: int = 0
+    GEMINI_RPD_LIMIT: int = 0
+
+    # Optional per-model limit overrides keyed by 'provider:model_id' or 'model_id',
+    # e.g. {"gemini:gemini-2.5-flash": {"rpm": 10, "tpm": 250000, "output_tpm": 0, "rpd": 250}}
+    MODEL_RATE_LIMITS: dict[str, dict[str, int]] = Field(default_factory=dict)
+
     PIPELINE_INPUT_COST_PER_1M: float = 0.075
     PIPELINE_OUTPUT_COST_PER_1M: float = 0.30
     JUDGE_INPUT_COST_PER_1M: float = 0.20
@@ -84,6 +98,46 @@ class Settings(BaseSettings):
         if not value or not str(value).strip():
             return "https://cloud.langfuse.com"
         return str(value).strip()
+
+    def get_model_rate_limits(self, model_spec: str) -> dict[str, int]:
+        """Return `{rpm, tpm, output_tpm, rpd}` limits for `model_spec`."""
+        provider, model_id = parse_model_spec(model_spec)
+        canonical = f"{provider}:{model_id}"
+        if provider == "gemini":
+            base = {
+                "rpm": self.GEMINI_RPM_LIMIT,
+                "tpm": self.GEMINI_TPM_LIMIT,
+                "output_tpm": self.GEMINI_OUTPUT_TPM_LIMIT,
+                "rpd": self.GEMINI_RPD_LIMIT,
+            }
+        else:
+            base = {
+                "rpm": self.GROQ_RPM_LIMIT,
+                "tpm": self.GROQ_TPM_LIMIT,
+                "output_tpm": self.GROQ_OUTPUT_TPM_LIMIT,
+                "rpd": self.GROQ_RPD_LIMIT,
+            }
+        override = (
+            self.MODEL_RATE_LIMITS.get(canonical)
+            or self.MODEL_RATE_LIMITS.get(model_id)
+            or {}
+        )
+        for key in ("rpm", "tpm", "output_tpm", "rpd"):
+            if key in override:
+                base[key] = int(override[key])
+        return base
+
+
+def parse_model_spec(model_spec: str) -> tuple[Literal["groq", "gemini"], str]:
+    """Parse `'provider:model_id'` (or bare model ID) into `(provider, model_id)`."""
+    raw = (model_spec or "").strip()
+    if raw.startswith("gemini:"):
+        return "gemini", raw.split(":", 1)[1].strip()
+    if raw.startswith("groq:"):
+        return "groq", raw.split(":", 1)[1].strip()
+    if raw.lower().startswith("gemini-"):
+        return "gemini", raw
+    return "groq", raw
 
 
 @lru_cache(maxsize=1)
