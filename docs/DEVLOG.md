@@ -111,6 +111,12 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - **Graph (`backend/app/graph/{state,prompts,nodes,builder}.py`)**: Modular LangGraph state machine supporting `graph.stream()` and `invoke()`, with `guardrail` pass-through, `router` (`ROUTER_MODEL`, default `"documents"` fallback), `retrieve` (`RETRIEVAL_MODE`), conservative `grade` (`GRADER_MODEL`, false-premise detection, distillation log to `data/processed/grader_log.jsonl`), bounded `rewrite` (`REWRITE_MODEL`, capped at `MAX_RETRIES=2`), cached/counted Tavily `web_search` (`backend/app/retrieval/web_search.py`), `generate` (`GENERATOR_MODEL`, structured `cited` indices), `direct_answer`, and `fallback_refuse`.
   - **Variants & Diagnostics (`evals/run_eval.py`, `backend/app/cli.py`)**: Registered `"graded"` (no router/rewrite/web) and `"agentic"`, added `--mode agentic --show-trace` and `--mode graded`, added Tavily usage to `cli.py quota`, recorded `route`, `final_status`, `calls_by_role`, `retry_count`, `web_used`, `trace`, and `final_status_distribution` in eval outputs, and propagated `QuotaExhausted` cleanly.
 
+## Phase 6 & S1 — Guardrails, Faithfulness, Confidence (`agentic_v2`) & Statistics (Code)
+- **What was built**:
+  - **S1 Statistics & Analysis (`evals/analysis/{stats,report}.py`)**: Added `paired_bootstrap_diff`, `mcnemar_exact`, `wilson_ci`, `minimum_detectable_effect` power simulation, deterministic failure taxonomy (`evals/analysis/failures.csv`), and offline chart + `docs/RESULTS.md` report generator (installed `scipy`, `pandas`, `matplotlib`).
+  - **P6 Answer Quality (`backend/app/graph/{guard,confidence,prompts_v2,nodes_v2,builder_v2}.py`)**: Added `agentic_v2` (and `agentic_v2_noguard` / `agentic_v2_nofaith` ablations) keeping frozen Phase 5 prompts untouched (`all flags off` matches frozen `agentic` identically in regression test). Includes two-tier heuristic input guard (`HIGH` block / `MEDIUM` hardened), `<untrusted_source>` delimiting, output sanitizer + startup canary leak blocking, claim-level faithfulness check with 1 regeneration + refusal fallback, and deterministic `high`/`medium`/`low` confidence rules documented in `docs/CONFIDENCE.md`.
+
+
 
 
 

@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     GRADER_MODEL: str = ""
     REWRITE_MODEL: str = ""
     GENERATOR_MODEL: str = ""
+    FAITHFULNESS_MODEL: str = ""
+    GUARD_MODEL: str = ""
+    GUARD_MODEL_ENABLED: bool = False
     PIPELINE_REASONING_EFFORT: Literal["low", "medium", "high"] = "low"
     PIPELINE_MAX_COMPLETION_TOKENS: int = 1024
     JUDGE_MODEL: str = "qwen/qwen3.8-27b"
@@ -103,9 +106,14 @@ class Settings(BaseSettings):
     MATH_HEAVY_SYMBOL_RATIO: float = 0.22
     LOW_QUALITY_JUNK_RATIO: float = 0.35
 
-    # Agent feature flags
+    # Agent & Phase 6 feature flags
     ENABLE_REWRITE: bool = True
     ENABLE_WEB: bool = True
+    GUARD_ENABLED: bool = True
+    GUARD_MAX_INPUT_CHARS: int = 1000
+    SANITIZE_OUTPUT: bool = True
+    FAITHFULNESS_ENABLED: bool = True
+    CONFIDENCE_ENABLED: bool = True
 
     # Local paths
     CACHE_DIR: Path = ROOT_DIR / ".diskcache"
@@ -131,6 +139,10 @@ class Settings(BaseSettings):
             self.REWRITE_MODEL = self.PIPELINE_MODEL
         if not self.GENERATOR_MODEL.strip():
             self.GENERATOR_MODEL = self.PIPELINE_MODEL
+        if not self.FAITHFULNESS_MODEL.strip():
+            self.FAITHFULNESS_MODEL = self.GRADER_MODEL
+        if not self.GUARD_MODEL.strip():
+            self.GUARD_MODEL = self.ROUTER_MODEL
         return self
 
     def get_model_rate_limits(self, model_spec: str) -> dict[str, int]:
@@ -170,10 +182,12 @@ class Settings(BaseSettings):
 
 
 def get_role_model(
-    role: Literal["pipeline", "router", "grader", "rewrite", "generator", "judge"],
+    role: Literal[
+        "pipeline", "router", "grader", "rewrite", "generator", "judge", "faithfulness", "guard"
+    ],
     settings: Settings | None = None,
 ) -> str:
-    """Return the configured model spec for `role` (`pipeline`, `router`, `grader`, `rewrite`, `generator`, `judge`)."""
+    """Return the configured model spec for `role`."""
     cfg = settings or get_settings()
     mapping = {
         "pipeline": cfg.PIPELINE_MODEL,
@@ -181,6 +195,8 @@ def get_role_model(
         "grader": cfg.GRADER_MODEL or cfg.PIPELINE_MODEL,
         "rewrite": cfg.REWRITE_MODEL or cfg.PIPELINE_MODEL,
         "generator": cfg.GENERATOR_MODEL or cfg.PIPELINE_MODEL,
+        "faithfulness": cfg.FAITHFULNESS_MODEL or cfg.GRADER_MODEL or cfg.PIPELINE_MODEL,
+        "guard": cfg.GUARD_MODEL or cfg.ROUTER_MODEL or cfg.PIPELINE_MODEL,
         "judge": cfg.JUDGE_MODEL,
     }
     if role not in mapping:
@@ -192,7 +208,10 @@ def get_role_models_map(settings: Settings | None = None) -> dict[str, str]:
     """Return canonical `'provider:model_id'` strings for every LLM role."""
     cfg = settings or get_settings()
     out: dict[str, str] = {}
-    for role in ("pipeline", "router", "grader", "rewrite", "generator", "judge"):
+    roles = ["pipeline", "router", "grader", "rewrite", "generator", "faithfulness", "judge"]
+    if cfg.GUARD_MODEL_ENABLED:
+        roles.append("guard")
+    for role in roles:
         spec = get_role_model(role, cfg)  # type: ignore[arg-type]
         prov, mid = parse_model_spec(spec)
         out[role] = f"{prov}:{mid}"

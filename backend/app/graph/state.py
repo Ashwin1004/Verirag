@@ -38,3 +38,9 @@ class AgentState(TypedDict, total=False):
     cache_hit: bool
     web_used: bool
     retrieval_info: dict[str, Any]
+    hardened_mode: bool
+    guard_risk: str
+    guard_blocked: bool
+    faithfulness_passed: bool
+    confidence: str
+    confidence_reasons: list[str]

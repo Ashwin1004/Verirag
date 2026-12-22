@@ -24,6 +24,7 @@ from backend.app.baseline import answer as baseline_answer  # noqa: E402
 from backend.app.baseline import answer_closedbook, answer_hybrid  # noqa: E402
 from backend.app.config import Settings, get_role_model, get_role_models_map, get_settings  # noqa: E402
 from backend.app.graph.builder import run_agent  # noqa: E402
+from backend.app.graph.builder_v2 import run_agent_v2  # noqa: E402
 from backend.app.llm import QuotaExhausted, canonical_model_name  # noqa: E402
 from evals.dataset import load_eval_dataset  # noqa: E402
 from evals.metrics import evaluate_question, summarize_results  # noqa: E402
@@ -39,6 +40,11 @@ VARIANTS: dict[str, PipelineFn] = {
     "hybrid": lambda q: answer_hybrid(q, use_cache=True),
     "graded": lambda q: run_agent(q, variant="graded", use_cache=True),
     "agentic": lambda q: run_agent(q, variant="agentic", use_cache=True),
+    "agentic_v2": lambda q: run_agent_v2(q, use_cache=True),
+    "agentic_v2_noguard": lambda q: run_agent_v2(
+        q, guard_enabled=False, sanitize_output_enabled=False, use_cache=True
+    ),
+    "agentic_v2_nofaith": lambda q: run_agent_v2(q, faithfulness_enabled=False, use_cache=True),
     "closedbook": lambda q: answer_closedbook(q, use_cache=True),
 }
 
@@ -208,6 +214,10 @@ def _variant_active_roles(variant: str) -> list[str]:
         return ["grader", "generator", "judge"]
     if variant == "agentic":
         return ["router", "grader", "rewrite", "generator", "judge"]
+    if variant in ("agentic_v2", "agentic_v2_noguard"):
+        return ["router", "grader", "rewrite", "generator", "faithfulness", "judge"]
+    if variant == "agentic_v2_nofaith":
+        return ["router", "grader", "rewrite", "generator", "judge"]
     return ["pipeline", "judge"]
 
 
@@ -342,7 +352,18 @@ def run_evaluation(
             raise
 
         evaluated["split"] = row.get("split", split)
-        for diag_key in ("route", "calls_by_role", "retry_count", "web_used", "trace"):
+        for diag_key in (
+            "route",
+            "calls_by_role",
+            "retry_count",
+            "web_used",
+            "trace",
+            "confidence",
+            "confidence_reasons",
+            "guard_risk",
+            "hardened_mode",
+            "faithfulness_passed",
+        ):
             if diag_key in pipe_out:
                 evaluated[diag_key] = pipe_out[diag_key]
         if "final_status" in pipe_out and not evaluated.get("final_status"):

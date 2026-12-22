@@ -14,6 +14,7 @@ from rich.text import Text
 from backend.app.baseline import answer as baseline_answer
 from backend.app.baseline import format_citation_label
 from backend.app.graph.builder import run_agent
+from backend.app.graph.builder_v2 import run_agent_v2
 from backend.app.llm import list_quota_statuses
 from backend.app.retrieval.rerank import get_cohere_call_counts
 from backend.app.retrieval.web_search import get_tavily_call_counts
@@ -154,7 +155,7 @@ def main() -> int:
     ask_parser.add_argument("question", type=str, help="Question to answer")
     ask_parser.add_argument(
         "--mode",
-        choices=["baseline", "hybrid", "graded", "agentic"],
+        choices=["baseline", "hybrid", "graded", "agentic", "agentic_v2"],
         default="baseline",
         help="Pipeline mode",
     )
@@ -181,6 +182,8 @@ def main() -> int:
             res = answer_hybrid(args.question, use_cache=use_c)
         elif args.mode in ("graded", "agentic"):
             res = run_agent(args.question, variant=args.mode, use_cache=use_c)
+        elif args.mode == "agentic_v2":
+            res = run_agent_v2(args.question, use_cache=use_c)
         else:
             return 1
         _print_result(args.question, args.mode, res, show_trace=bool(args.show_trace))

@@ -54,6 +54,18 @@ def _variant_role_calls(
             "generator": (math.ceil(n_total * 0.8), n_total),
             "judge": (n_total, n_total),
         }
+    if variant in ("agentic_v2", "agentic_v2_noguard", "agentic_v2_nofaith"):
+        has_faith = variant != "agentic_v2_nofaith"
+        roles_dict = {
+            "router": (n_total, n_total),
+            "grader": (math.ceil(n_total * 1.5), n_total * (1 + max_retries + 1)),
+            "rewrite": (math.ceil(n_total * 0.4), n_total * max_retries),
+            "generator": (math.ceil(n_total * (0.9 if has_faith else 0.8)), n_total * (2 if has_faith else 1)),
+            "judge": (n_total, n_total),
+        }
+        if has_faith:
+            roles_dict["faithfulness"] = (math.ceil(n_total * 0.9), n_total * 2)
+        return roles_dict
     raise ValueError(f"Unknown variant '{variant}' for budget estimation.")
 
 
@@ -71,7 +83,7 @@ def estimate_budget(
 
     role_to_model: dict[str, str] = {
         role: canonical_model_name(get_role_model(role, cfg))  # type: ignore[arg-type]
-        for role in ("router", "grader", "rewrite", "generator", "judge")
+        for role in ("router", "grader", "rewrite", "generator", "faithfulness", "judge")
     }
 
     variant_breakdown: dict[str, dict[str, Any]] = {}
@@ -149,7 +161,16 @@ def main() -> int:
         "--variants",
         nargs="+",
         default=["baseline", "hybrid", "graded", "agentic"],
-        choices=["closedbook", "baseline", "hybrid", "graded", "agentic"],
+        choices=[
+            "closedbook",
+            "baseline",
+            "hybrid",
+            "graded",
+            "agentic",
+            "agentic_v2",
+            "agentic_v2_noguard",
+            "agentic_v2_nofaith",
+        ],
     )
     parser.add_argument("--split", default="test", choices=["all", "dev", "test"])
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_JSONL)

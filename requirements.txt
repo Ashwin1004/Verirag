@@ -21,3 +21,8 @@ diskcache
 python-dotenv
 rich
 pytest
+pytest-timeout
+scipy
+numpy
+pandas
+matplotlib
