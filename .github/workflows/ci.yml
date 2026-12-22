@@ -20,9 +20,9 @@ jobs:
       - name: Secret leak check
         run: python scripts/check_no_secrets.py
       - name: Compile check
-        run: python -m compileall -q backend evals scripts
+        run: python -m compileall -q backend evals scripts training
       - name: Ruff lint check
-        run: ruff check backend evals scripts
+        run: ruff check backend evals scripts training
       - name: Unit tests (mocked / zero quota)
         run: pytest --timeout=60 -x -q
 
