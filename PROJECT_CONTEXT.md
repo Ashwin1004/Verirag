@@ -48,3 +48,13 @@ verirag/
 8. Commit at the end of each phase with the message "phase N: <summary>" and push to origin main.
 9. If something in my instructions is ambiguous or a library API has changed, check the current documentation rather than guessing, and tell me what you chose.
 10. Keep a running docs/DEVLOG.md. After each phase, append what was built, what broke, and how it was fixed. This is interview material.
+
+## ADDENDUM (supersedes earlier text where it conflicts)
+1. FREE TIERS ONLY. I cannot pay. Every LLM call goes through llm.py, which enforces per-model quotas, caches on disk, and raises QuotaExhausted instead of sleeping for hours. Roles (router, grader, rewrite, generator, judge, faithfulness, guard) are separate models set in .env; the judge must never be the same model as the generator. Never hardcode a model name outside config.
+2. BUILD vs TEST. Build prompts write code and run only compile checks and mocked unit tests (fake clients, fake clock). Real LLM, Tavily, Cohere or Pinecone-write calls happen only when a prompt is marked as a testing prompt.
+3. FROZEN VARIANTS. After the commit tagged eval-freeze, the variants baseline, hybrid, graded and agentic, their prompts, thresholds and the dataset must never change. New work becomes a NEW variant (agentic_v2, agentic_distilled). Any variant designed after seeing test results is labelled "post-hoc" in all docs. Add a unit test that hashes the prompts of frozen variants.
+4. DATA. The knowledge base for evaluation is a copyrighted textbook. It, its chunks, evals/dataset.jsonl, review files, result JSON files, grader logs and any training data derived from it are gitignored and never published. The PUBLIC DEMO uses a separate open corpus (NIST publications) selected by KNOWLEDGE_BASE=open|textbook, with its own Pinecone namespace and its own description text (KB_DESCRIPTION) used by the router. In demo mode no response may contain more than 25 consecutive words of source text.
+5. HONESTY. No number may appear in README, docs or resume text unless it comes from a results file in the repo. Report n and 95 percent bootstrap intervals. State limitations plainly: 28 test questions (14 book, 7 web, 7 unanswerable), no questions from Chapter 8, few from Chapters 1, 4 and 9, retrieval mode chosen using all book questions, which model played which role.
+6. SECRETS. Secrets only in .env. Before every commit run git status and confirm no .env, data, result or key-like strings are staged.
+7. Keep docs/DEVLOG.md updated after every phase, including what broke and how it was fixed.
+
