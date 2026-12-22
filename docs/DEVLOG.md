@@ -99,6 +99,14 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - Windows Python 3.11 required installing `tzdata` so `ZoneInfo("America/Los_Angeles")` resolves cleanly.
   - On live Gemini verification (`check_keys.py --gemini-only`), `gemini-2.5-flash` returned `404 NOT_FOUND` (unavailable to new users) and `gemini-2.5-flash-lite` returned `429` (`limit: 0`), while `gemini-3.7-flash` passed cleanly — and truncated a `max_output_tokens=64` reply because Gemini 3 models use thinking tokens by default (so `JUDGE_MAX_COMPLETION_TOKENS >= 512` + `ThinkingConfig` mapping is required).
 
+## Phase 4 — Hybrid Retrieval & Reranking (Code)
+- **What was built**:
+  - **BM25 (`backend/app/retrieval/bm25.py`)**: Regex tokenizer retaining lowercase words, numbers, acronyms, and hyphenated technical terms (+ split components), persisted to `data/processed/bm25.pkl` with lazy disk loading and `--build-bm25` CLI flag in `backend/ingest.py`.
+  - **Hybrid RRF (`backend/app/retrieval/hybrid.py`)**: Combines vector top-`TOP_K_RETRIEVE` and BM25 top-`TOP_K_RETRIEVE` using Reciprocal Rank Fusion (`k=60`) while preserving `vector_score`, `bm25_score`, `rrf_score`, and full chunk metadata.
+  - **Cohere Reranker (`backend/app/retrieval/rerank.py`)**: Uses `rerank-v3.5` with `.diskcache/rerank/` caching keyed by `(model, query, sorted chunk_ids, top_n)`, `COHERE_RPM=10` sliding-window rate limiting, persisted monthly/total API call tracking shown in `python -m backend.app.cli quota`, and graceful fallback to un-reranked RRF ordering on error (`reranked=False`).
+  - **Unified Retrieval & Eval (`backend/app/retrieval/retrieve.py`, `backend/app/baseline.py`, `evals/run_eval.py`, `evals/retrieval_experiments.py`)**: Added `retrieve(query, mode)` (`RETRIEVAL_MODE="hybrid_rerank"` default), `"hybrid"` control-comparison variant using the exact frozen baseline prompt, frozen baseline SHA-256 prompt hash test, and retrieval-only experiment script (plus dry-preview-guarded chunk-size & 768-dim `verirag-768` sweeps).
+
+
 
 
 

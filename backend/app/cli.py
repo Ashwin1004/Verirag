@@ -14,6 +14,7 @@ from rich.text import Text
 from backend.app.baseline import answer as baseline_answer
 from backend.app.baseline import format_citation_label
 from backend.app.llm import list_quota_statuses
+from backend.app.retrieval.rerank import get_cohere_call_counts
 
 console = Console()
 
@@ -85,6 +86,12 @@ def _print_quota_table(*, allow_unset_limits: bool = False) -> int:
             ", ".join(missing) if missing else "[green]none[/green]",
         )
     console.print(tbl)
+
+    co_counts = get_cohere_call_counts()
+    console.print(
+        f"[cyan]Cohere Rerank calls ({co_counts['month']}):[/cyan] "
+        f"{co_counts['month_calls']} this month / {co_counts['total_calls']} total"
+    )
 
     if missing_active and not allow_unset_limits:
         for mod, miss in missing_active:

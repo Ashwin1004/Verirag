@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.table import Table
 
 from backend.app.config import ROOT_DIR, get_settings
+from backend.app.retrieval.bm25 import build_bm25_index
 from backend.app.retrieval.embeddings import embed_documents, get_embedding_dimension
 from backend.ingestion.chunk import chunk_pages
 from backend.ingestion.clean import CleanStats, clean_document_pages
@@ -134,6 +135,8 @@ def run_ingestion(
 
     chunks_path = settings.PROCESSED_DIR / "chunks.jsonl"
     write_chunks_jsonl(chunks, chunks_path)
+    bm25_path = settings.PROCESSED_DIR / "bm25.pkl"
+    build_bm25_index(chunks_path=chunks_path, bm25_path=bm25_path, settings=settings)
 
     elapsed = time.perf_counter() - t0
     avg_tokens = sum(c.token_count for c in chunks) / len(chunks)
@@ -185,7 +188,17 @@ def main() -> int:
         action="store_true",
         help="Clear the target Pinecone namespace before upserting.",
     )
+    parser.add_argument(
+        "--build-bm25",
+        action="store_true",
+        help="Build data/processed/bm25.pkl from existing chunks.jsonl without re-ingesting.",
+    )
     args = parser.parse_args()
+
+    if args.build_bm25:
+        _, indexed_chunks = build_bm25_index(settings=settings)
+        console.print(f"[green]Built BM25 index for {len(indexed_chunks)} chunks.[/green]")
+        return 0
 
     input_path = args.path if args.path.is_absolute() else (ROOT_DIR / args.path)
     run_ingestion(

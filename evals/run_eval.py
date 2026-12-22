@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from backend.app.baseline import answer as baseline_answer  # noqa: E402
-from backend.app.baseline import answer_closedbook  # noqa: E402
+from backend.app.baseline import answer_closedbook, answer_hybrid  # noqa: E402
 from backend.app.config import Settings, get_role_model, get_role_models_map, get_settings  # noqa: E402
 from backend.app.llm import QuotaExhausted, canonical_model_name  # noqa: E402
 from evals.dataset import load_eval_dataset  # noqa: E402
@@ -33,6 +33,7 @@ PipelineFn = Callable[[str], dict[str, Any]]
 
 VARIANTS: dict[str, PipelineFn] = {
     "baseline": lambda q: baseline_answer(q, use_cache=True),
+    "hybrid": lambda q: answer_hybrid(q, use_cache=True),
     "closedbook": lambda q: answer_closedbook(q, use_cache=True),
 }
 

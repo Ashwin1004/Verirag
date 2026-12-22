@@ -222,3 +222,41 @@ def answer_closedbook(
         "reasoning_tokens": llm_res.reasoning_tokens,
         "cache_hit": llm_res.cache_hit,
     }
+
+
+def answer_hybrid(
+    question: str,
+    *,
+    use_cache: bool = True,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Run hybrid+rerank retrieval with the exact same baseline prompt and parsing."""
+    from backend.app.retrieval.retrieve import retrieve
+
+    t0 = time.perf_counter()
+    cfg = settings or get_settings()
+    chunks, ret_info = retrieve(
+        question,
+        mode="hybrid_rerank",
+        use_cache=use_cache,
+        settings=cfg,
+    )
+    messages = build_baseline_prompt(question, chunks)
+    llm_res = complete_text(
+        messages,
+        role="pipeline",
+        use_cache=use_cache,
+        settings=cfg,
+    )
+    citations = parse_citations(llm_res.content, chunks)
+    return {
+        "answer": llm_res.content,
+        "citations": citations,
+        "retrieved_chunks": chunks,
+        "retrieval_info": ret_info,
+        "latency_s": round(time.perf_counter() - t0, 4),
+        "prompt_tokens": llm_res.prompt_tokens,
+        "completion_tokens": llm_res.completion_tokens,
+        "reasoning_tokens": llm_res.reasoning_tokens,
+        "cache_hit": llm_res.cache_hit,
+    }
