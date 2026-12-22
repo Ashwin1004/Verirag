@@ -3,7 +3,6 @@ import { AnswerBody } from "./components/AnswerBody";
 import { BadgeStrip } from "./components/BadgeStrip";
 import { CitationsPanel } from "./components/CitationsPanel";
 import { ExamplesBar } from "./components/ExamplesBar";
-import { TraceTimeline } from "./components/TraceTimeline";
 import { ApiRateOrCapacityError, streamQuestion } from "./lib/sse";
 import type { ChatTurn, ExampleItem, InfoPayload } from "./types";
 
@@ -231,12 +230,14 @@ export default function App() {
                       </svg>
                     </div>
                     <div className="min-w-0 flex-1">
-                      <TraceTimeline trace={turn.trace} streaming={turn.status === "streaming"} />
-
-                      {turn.status === "streaming" && !resp && turn.trace.length === 0 && (
+                      {turn.status === "streaming" && !resp && (
                         <div className="flex items-center gap-2 text-sm text-slate-400">
                           <span className="h-2 w-2 animate-ping rounded-full bg-indigo-500" />
-                          <span>Searching knowledge base...</span>
+                          <span>
+                            {turn.trace.length > 0
+                              ? `${turn.trace[turn.trace.length - 1].node}...`
+                              : "Thinking..."}
+                          </span>
                         </div>
                       )}
 
@@ -262,6 +263,7 @@ export default function App() {
                             hardenedMode={resp.hardened_mode}
                             recordedRun={turn.recordedRun}
                             latencyS={resp.latency_s}
+                            trace={turn.trace}
                           />
                         </>
                       )}

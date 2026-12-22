@@ -14,16 +14,30 @@ from pydantic import BaseModel
 T = TypeVar("T", bound=BaseModel)
 
 _GREETING_RE = re.compile(
-    r"^\s*(?:hi+|hii+|hello+|hey+|hola|howdy|yo|sup|greetings|thanks?|thank\s+you|"
-    r"good\s+(?:morning|afternoon|evening)|how\s+are\s+you(?:\s+doing)?)\b[!?.\s]*$",
+    r"^\s*(?:"
+    r"(?:hi+|hii+|hello+|hey+|hola|howdy|yo|sup|greetings)"
+    r"(?:[\s,!.\-?]+(?:there|everyone|all|verirag|bot|assistant|"
+    r"how\s+(?:are|r)\s+(?:you|u)(?:\s+doing)?|what'?s\s+up|good\s+(?:morning|afternoon|evening)))*"
+    r"|(?:good\s+(?:morning|afternoon|evening|night))"
+    r"|(?:how\s+(?:are|r)\s+(?:you|u)(?:\s+doing)?)"
+    r"|(?:who\s+are\s+you|what\s+are\s+you|what\s+can\s+you\s+do|help)"
+    r"|(?:thanks?(?:\s+(?:you|a\s+lot|so\s+much))?|thank\s+you(?:\s+(?:very\s+much|so\s+much))?|bye|goodbye)"
+    r")[!?.\s]*$",
     re.IGNORECASE,
 )
+
+
+def is_casual_greeting(text: str) -> bool:
+    """Return True for conversational greetings, pleasantries, or identity small talk."""
+    return bool(_GREETING_RE.match((text or "").strip()))
 
 _SOURCE_BLOCK_RE = re.compile(
     r'<untrusted_source\s+id="(\d+)"[^>]*>\s*(.*?)\s*</untrusted_source>',
     re.DOTALL,
 )
 _NUMBERED_BLOCK_RE = re.compile(r"(?:^|\n)\[(\d+)\]\s+[^\n]+\n(.*?)(?=\n\[(\d+)\]\s|\Z)", re.DOTALL)
+_GARBLED_MATH_RE = re.compile(r"[\u00a0-\u02ff]|(?:\b[a-zA-Z]\s+){4,}")
+_QUIZ_HEADER_RE = re.compile(r"(?:YOU ARE NOW READY TO ATTEMPT|LINKED TO LO|Solved problems|Review questions)", re.IGNORECASE)
 
 
 def is_stub_mode(settings: Any | None = None) -> bool:
@@ -80,19 +94,32 @@ def _extract_source_snippets(messages: list[dict[str, str]]) -> list[tuple[int, 
     return pairs
 
 
-def _is_greeting_question(question: str) -> bool:
-    """Return True for short conversational greetings/pleasantries."""
-    return bool(_GREETING_RE.match((question or "").strip()))
+def _is_clean_prose_sentence(sentence: str) -> bool:
+    """Return True if sentence reads as natural prose without PDF equation/quiz noise."""
+    s = sentence.strip()
+    if len(s) < 30 or not s[0].isupper():
+        return False
+    if _GARBLED_MATH_RE.search(s) or _QUIZ_HEADER_RE.search(s):
+        return False
+    alpha_chars = sum(1 for ch in s if ch.isalpha())
+    return (alpha_chars / max(1, len(s))) >= 0.62
 
 
 def _pick_relevant_sentences(question: str, passage: str, max_sentences: int = 2) -> str:
-    """Select sentences from `passage` with highest keyword overlap to `question`."""
-    q_words = {w for w in re.findall(r"[a-z0-9]{3,}", question.lower()) if w not in {"what", "how", "why", "does", "the", "and", "for"}}
-    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", passage) if len(s.strip()) > 20]
-    if not sents:
-        return passage[:260].strip()
+    """Select clean prose sentences from `passage` with highest keyword overlap to `question`."""
+    q_words = {
+        w
+        for w in re.findall(r"[a-z0-9]{3,}", question.lower())
+        if w not in {"what", "how", "why", "does", "the", "and", "for", "with", "that", "this"}
+    }
+    raw_sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", passage)]
+    clean_sents = [s for s in raw_sents if _is_clean_prose_sentence(s)]
+    pool = clean_sents if clean_sents else [s for s in raw_sents if len(s) > 25 and not _QUIZ_HEADER_RE.search(s)]
+    if not pool:
+        return ""
+
     scored = []
-    for pos, sent in enumerate(sents):
+    for pos, sent in enumerate(pool):
         s_words = set(re.findall(r"[a-z0-9]{3,}", sent.lower()))
         overlap = len(q_words & s_words)
         scored.append((overlap, -pos, sent))
@@ -106,10 +133,11 @@ def stub_text_completion(model: str, messages: list[dict[str, str]]) -> tuple[st
     elapsed = _maybe_stub_sleep()
     question = _extract_question_from_messages(messages)
 
-    if _is_greeting_question(question):
+    if is_casual_greeting(question):
         text = (
-            "Hello! How can I help you today?\n\n"
-            "I'm **VeriRAG**, an evidence-grounded research assistant. Ask me any question about **Information Theory, Error-Correcting Codes, Cryptography, or NIST standards**, and I'll retrieve relevant passages, verify support, and cite the exact pages."
+            "Hello! I'm doing well — how can I help you today?\n\n"
+            "I'm **VeriRAG**, an evidence-grounded research assistant. Ask me anything about "
+            "**Information Theory, Error-Correcting Codes, Cryptography, or NIST standards**, and I'll look up relevant sections and cite the exact pages."
         )
         return text, 80, 42, elapsed
 
@@ -117,13 +145,13 @@ def stub_text_completion(model: str, messages: list[dict[str, str]]) -> tuple[st
     if sources:
         idx, body = sources[0]
         excerpt = _pick_relevant_sentences(question, body, max_sentences=2)
-        text = f"{excerpt} [{idx}]"
-        return text, 120, 48, elapsed
+        if excerpt:
+            return f"{excerpt} [{idx}]", 120, 48, elapsed
 
     text = (
-        f"I received your question: *{question}*.\n\n"
-        "- No external LLM call was made because `LLM_STUB=1` is active.\n"
-        "- Unset `LLM_STUB` in your terminal to generate full live answers from Groq/Gemini."
+        f"I received your question about *{question}*.\n\n"
+        "Right now the server is running in offline stub mode (`LLM_STUB=1`), so live LLM generation is paused. "
+        "Restart `uvicorn` without `LLM_STUB` to get full synthesized answers from your configured Groq/Gemini model."
     )
     return text, 90, 40, elapsed
 
@@ -140,7 +168,7 @@ def stub_structured_completion(
 
     payload: dict[str, Any]
     if name == "RouterOutput":
-        route = "direct" if _is_greeting_question(question) else "documents"
+        route = "direct" if is_casual_greeting(question) else "documents"
         reason = (
             "Casual greeting routed directly without retrieval."
             if route == "direct"
@@ -157,30 +185,39 @@ def stub_structured_completion(
         }
     elif name == "GenerateOutput":
         if sources:
-            cited_nums: list[int] = []
-            bullets: list[str] = []
-            for idx, body in sources[:2]:
+            sections: list[tuple[int, str]] = []
+            for idx, body in sources[:3]:
                 snippet = _pick_relevant_sentences(question, body, max_sentences=2)
                 if snippet:
-                    cited_nums.append(idx)
-                    bullets.append(f"- {snippet} [{idx}]")
-            lead_idx, lead_body = sources[0]
-            lead = _pick_relevant_sentences(question, lead_body, max_sentences=1)
-            answer_parts = [f"{lead} [{lead_idx}]"]
-            if len(bullets) > 1:
-                answer_parts.append("### Supporting Context\n\n" + "\n".join(bullets[1:]))
-            payload = {
-                "answer": "\n\n".join(answer_parts),
-                "cited": cited_nums or [1],
-            }
+                    sections.append((idx, snippet))
+
+            if sections:
+                lead_idx, lead_text = sections[0]
+                parts = [f"{lead_text} [{lead_idx}]"]
+                if len(sections) > 1:
+                    bullets = [f"- {txt} [{i}]" for i, txt in sections[1:]]
+                    parts.append("\n".join(bullets))
+                payload = {
+                    "answer": "\n\n".join(parts),
+                    "cited": [i for i, _ in sections],
+                }
+            else:
+                first_idx = sources[0][0]
+                payload = {
+                    "answer": (
+                        f"I found source material related to **{question}** [{first_idx}], though the extracted text is mostly mathematical equations.\n\n"
+                        "- Start the backend in live model mode (without `LLM_STUB=1`) so the LLM can interpret and explain the formulas cleanly."
+                    ),
+                    "cited": [first_idx],
+                }
         else:
             payload = {
-                "answer": f"No retrieved source passages were available to answer *{question}* [1].",
-                "cited": [1],
+                "answer": f"No retrieved source passages were available to answer *{question}*.",
+                "cited": [],
             }
     elif name == "FaithfulnessOutput":
         payload = {
-            "claims": [{"claim": "Response quotes and summarizes retrieved passages accurately.", "supported": True}],
+            "claims": [{"claim": "Response summarizes retrieved passages accurately.", "supported": True}],
             "all_supported": True,
             "reason": "All claims trace directly to the retrieved source blocks.",
         }
@@ -215,8 +252,8 @@ def stub_pinecone_chunks(question: str, top_k: int = 5) -> list[dict[str, Any]]:
             "page_start": i,
             "page_end": i,
             "text": (
-                f"Reference passage {i} related to '{question[:60]}'. "
-                "Local BM25 passages will appear automatically once indexed."
+                f"Reference passage {i} explaining concepts related to {question[:60]}. "
+                "Local BM25 passages appear automatically once indexed."
             ),
             "math_heavy": False,
             "low_quality": False,

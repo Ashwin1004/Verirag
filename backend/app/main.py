@@ -27,6 +27,7 @@ from backend.app.graph.builder_v2 import run_agent_v2, stream_agent_v2
 from backend.app.llm import QuotaExhausted
 from backend.app.observability import flush_observability, observe_span
 from backend.app.retrieval.retrieve import resolve_namespace_and_bm25
+from backend.app.stub import is_stub_mode
 
 logger = logging.getLogger(__name__)
 
@@ -375,7 +376,7 @@ def create_app(
             "chunks_ready": chunks_path.exists(),
             "pinecone": pc_status,
             "daily_cap": daily_cap.get_status(),
-            "stub_mode": bool(cfg.LLM_STUB),
+            "stub_mode": is_stub_mode(cfg),
         }
         health_cache["ts"] = now
         health_cache["payload"] = payload
@@ -395,7 +396,7 @@ def create_app(
             "daily_question_cap": cfg.DEMO_DAILY_QUESTION_CAP,
             "models": get_role_models_map(cfg),
             "examples_available": examples_ok,
-            "stub_mode": bool(cfg.LLM_STUB),
+            "stub_mode": is_stub_mode(cfg),
         }
 
     @app.get("/api/examples")

@@ -66,7 +66,7 @@ describe("App component", () => {
     await waitFor(() => {
       expect(screen.getByText(/ML-KEM is specified in FIPS 203/)).toBeInTheDocument();
       expect(screen.getByText("Recorded run")).toBeInTheDocument();
-      expect(screen.getByText("Grounded in docs")).toBeInTheDocument();
+      expect(screen.getByText(/high confidence/i)).toBeInTheDocument();
     });
   });
 

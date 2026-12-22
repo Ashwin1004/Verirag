@@ -15,6 +15,7 @@ from backend.app.graph.guard import (
     check_input_guard,
     format_untrusted_sources,
     get_process_canary,
+    is_casual_greeting,
     sanitize_output,
 )
 from backend.app.graph.nodes import (
@@ -139,6 +140,25 @@ def router_v2_node(
     t0 = time.perf_counter()
     cfg = settings or get_settings()
     model_canon = canonical_model_name(get_role_model("router", cfg))
+
+    if is_casual_greeting(state["question"]):
+        usage = _accumulate_usage(state, "router", 0, 0, 0)
+        return {
+            "route": "direct",
+            **usage,
+            "trace": _append_trace(
+                state,
+                {
+                    "node": "router",
+                    "decision": "direct",
+                    "detail": "Casual greeting / small talk routed directly.",
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    "tokens": 0,
+                    "model": "heuristic",
+                },
+            ),
+        }
+
     kb_desc = cfg.KB_DESCRIPTION.strip() or DEFAULT_TEXTBOOK_KB_DESC
     sys_prompt = ROUTER_V2_SYSTEM_PROMPT.format(kb_description=kb_desc)
 
