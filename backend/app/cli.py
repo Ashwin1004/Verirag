@@ -13,26 +13,61 @@ from rich.text import Text
 
 from backend.app.baseline import answer as baseline_answer
 from backend.app.baseline import format_citation_label
+from backend.app.graph.builder import run_agent
 from backend.app.llm import list_quota_statuses
 from backend.app.retrieval.rerank import get_cohere_call_counts
+from backend.app.retrieval.web_search import get_tavily_call_counts
 
 console = Console()
 
 
-def _print_result(question: str, mode: str, result: dict[str, Any]) -> None:
-    """Render answer, citations, latency, token usage, and cache status with rich."""
+def _print_result(
+    question: str,
+    mode: str,
+    result: dict[str, Any],
+    *,
+    show_trace: bool = False,
+) -> None:
+    """Render answer, citations, latency, token usage, cache status, and optional trace."""
     console.print(f"\n[bold cyan]Question:[/bold cyan] {question}  [dim](mode={mode})[/dim]")
-    console.print(Panel(Text(str(result.get("answer", ""))), title="Answer", border_style="green"))
+    status = result.get("final_status", "")
+    title = f"Answer ({status})" if status else "Answer"
+    border = "yellow" if status == "refused" else "green"
+    console.print(Panel(Text(str(result.get("answer", ""))), title=title, border_style=border))
 
     citations = result.get("citations", []) or []
     if citations:
         console.print("[bold]Citations:[/bold]")
         for cit in citations:
-            label = format_citation_label(cit)
+            if cit.get("source_type") == "web" or cit.get("url"):
+                label = f"[{cit['n']}] Web: {cit.get('title', '')} — {cit.get('url', '')}"
+            else:
+                label = format_citation_label(cit)
             snippet = " ".join(str(cit.get("text", "")).split())[:180]
             console.print(f"  {label}\n    [dim]{snippet}...[/dim]")
     else:
         console.print("[yellow]Citations:[/yellow] None cited in answer.")
+
+    if show_trace and result.get("trace"):
+        trace_tbl = Table(title="Agent Execution Trace", header_style="bold")
+        trace_tbl.add_column("#", justify="right")
+        trace_tbl.add_column("Node", style="bold")
+        trace_tbl.add_column("Model")
+        trace_tbl.add_column("Decision")
+        trace_tbl.add_column("Tokens", justify="right")
+        trace_tbl.add_column("Latency (ms)", justify="right")
+        trace_tbl.add_column("Detail")
+        for idx, ev in enumerate(result["trace"], start=1):
+            trace_tbl.add_row(
+                str(idx),
+                str(ev.get("node", "")),
+                str(ev.get("model", "")),
+                str(ev.get("decision", "")),
+                str(ev.get("tokens", 0)),
+                f"{float(ev.get('latency_ms', 0.0)):.1f}",
+                str(ev.get("detail", "")),
+            )
+        console.print(trace_tbl)
 
     cache_label = "[green]HIT[/green]" if result.get("cache_hit") else "[yellow]MISS[/yellow]"
     stats_table = Table(show_header=True, header_style="bold")
@@ -88,9 +123,12 @@ def _print_quota_table(*, allow_unset_limits: bool = False) -> int:
     console.print(tbl)
 
     co_counts = get_cohere_call_counts()
+    tav_counts = get_tavily_call_counts()
     console.print(
         f"[cyan]Cohere Rerank calls ({co_counts['month']}):[/cyan] "
-        f"{co_counts['month_calls']} this month / {co_counts['total_calls']} total"
+        f"{co_counts['month_calls']} this month / {co_counts['total_calls']} total\n"
+        f"[cyan]Tavily Search calls ({tav_counts['month']}):[/cyan] "
+        f"{tav_counts['month_calls']} this month / {tav_counts['total_calls']} total"
     )
 
     if missing_active and not allow_unset_limits:
@@ -116,10 +154,11 @@ def main() -> int:
     ask_parser.add_argument("question", type=str, help="Question to answer")
     ask_parser.add_argument(
         "--mode",
-        choices=["baseline"],
+        choices=["baseline", "hybrid", "graded", "agentic"],
         default="baseline",
         help="Pipeline mode",
     )
+    ask_parser.add_argument("--show-trace", action="store_true", help="Print step-by-step agent trace")
     ask_parser.add_argument("--no-cache", action="store_true", help="Bypass LLM disk cache")
 
     quota_parser = subparsers.add_parser(
@@ -133,10 +172,19 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.command == "ask":
+        use_c = not args.no_cache
         if args.mode == "baseline":
-            res = baseline_answer(args.question, use_cache=not args.no_cache)
-            _print_result(args.question, args.mode, res)
-            return 0
+            res = baseline_answer(args.question, use_cache=use_c)
+        elif args.mode == "hybrid":
+            from backend.app.baseline import answer_hybrid
+
+            res = answer_hybrid(args.question, use_cache=use_c)
+        elif args.mode in ("graded", "agentic"):
+            res = run_agent(args.question, variant=args.mode, use_cache=use_c)
+        else:
+            return 1
+        _print_result(args.question, args.mode, res, show_trace=bool(args.show_trace))
+        return 0
     if args.command == "quota":
         return _print_quota_table(allow_unset_limits=bool(args.allow_unset_limits))
 

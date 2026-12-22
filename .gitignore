@@ -23,6 +23,7 @@ node_modules/
 
 # Data & processed artifacts
 data/processed/*
+data/processed/grader_log.jsonl
 !data/processed/.gitkeep
 data/documents/*.pdf
 

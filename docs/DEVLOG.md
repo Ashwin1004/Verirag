@@ -106,6 +106,12 @@ Measured directly from Groq `x-ratelimit-*` HTTP response headers on this accoun
   - **Cohere Reranker (`backend/app/retrieval/rerank.py`)**: Uses `rerank-v3.5` with `.diskcache/rerank/` caching keyed by `(model, query, sorted chunk_ids, top_n)`, `COHERE_RPM=10` sliding-window rate limiting, persisted monthly/total API call tracking shown in `python -m backend.app.cli quota`, and graceful fallback to un-reranked RRF ordering on error (`reranked=False`).
   - **Unified Retrieval & Eval (`backend/app/retrieval/retrieve.py`, `backend/app/baseline.py`, `evals/run_eval.py`, `evals/retrieval_experiments.py`)**: Added `retrieve(query, mode)` (`RETRIEVAL_MODE="hybrid_rerank"` default), `"hybrid"` control-comparison variant using the exact frozen baseline prompt, frozen baseline SHA-256 prompt hash test, and retrieval-only experiment script (plus dry-preview-guarded chunk-size & 768-dim `verirag-768` sweeps).
 
+## Phase 5 — LangGraph Self-Correcting Agent (Code)
+- **What was built**:
+  - **Graph (`backend/app/graph/{state,prompts,nodes,builder}.py`)**: Modular LangGraph state machine supporting `graph.stream()` and `invoke()`, with `guardrail` pass-through, `router` (`ROUTER_MODEL`, default `"documents"` fallback), `retrieve` (`RETRIEVAL_MODE`), conservative `grade` (`GRADER_MODEL`, false-premise detection, distillation log to `data/processed/grader_log.jsonl`), bounded `rewrite` (`REWRITE_MODEL`, capped at `MAX_RETRIES=2`), cached/counted Tavily `web_search` (`backend/app/retrieval/web_search.py`), `generate` (`GENERATOR_MODEL`, structured `cited` indices), `direct_answer`, and `fallback_refuse`.
+  - **Variants & Diagnostics (`evals/run_eval.py`, `backend/app/cli.py`)**: Registered `"graded"` (no router/rewrite/web) and `"agentic"`, added `--mode agentic --show-trace` and `--mode graded`, added Tavily usage to `cli.py quota`, recorded `route`, `final_status`, `calls_by_role`, `retry_count`, `web_used`, `trace`, and `final_status_distribution` in eval outputs, and propagated `QuotaExhausted` cleanly.
+
+
 
 
 

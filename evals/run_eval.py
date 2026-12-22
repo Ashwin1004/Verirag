@@ -18,9 +18,12 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from collections import Counter
+
 from backend.app.baseline import answer as baseline_answer  # noqa: E402
 from backend.app.baseline import answer_closedbook, answer_hybrid  # noqa: E402
 from backend.app.config import Settings, get_role_model, get_role_models_map, get_settings  # noqa: E402
+from backend.app.graph.builder import run_agent  # noqa: E402
 from backend.app.llm import QuotaExhausted, canonical_model_name  # noqa: E402
 from evals.dataset import load_eval_dataset  # noqa: E402
 from evals.metrics import evaluate_question, summarize_results  # noqa: E402
@@ -34,6 +37,8 @@ PipelineFn = Callable[[str], dict[str, Any]]
 VARIANTS: dict[str, PipelineFn] = {
     "baseline": lambda q: baseline_answer(q, use_cache=True),
     "hybrid": lambda q: answer_hybrid(q, use_cache=True),
+    "graded": lambda q: run_agent(q, variant="graded", use_cache=True),
+    "agentic": lambda q: run_agent(q, variant="agentic", use_cache=True),
     "closedbook": lambda q: answer_closedbook(q, use_cache=True),
 }
 
@@ -293,6 +298,9 @@ def run_evaluation(
         console.print("[bold yellow]WARNING: Running with --allow-unreviewed (smoke test only).[/bold yellow]")
 
     def _build_payload(quota_info: dict[str, str] | None = None) -> dict[str, Any]:
+        status_dist = dict(
+            Counter(str(r.get("final_status") or "unknown") for r in completed_results)
+        )
         payload: dict[str, Any] = {
             "variant": variant,
             "split": split,
@@ -300,6 +308,7 @@ def run_evaluation(
             "smoke_test": is_smoke,
             "allow_unreviewed": allow_unreviewed,
             "models_by_role": models_by_role,
+            "final_status_distribution": status_dist,
             "summary": summarize_results(completed_results),
             "results": completed_results,
         }
@@ -333,6 +342,11 @@ def run_evaluation(
             raise
 
         evaluated["split"] = row.get("split", split)
+        for diag_key in ("route", "calls_by_role", "retry_count", "web_used", "trace"):
+            if diag_key in pipe_out:
+                evaluated[diag_key] = pipe_out[diag_key]
+        if "final_status" in pipe_out and not evaluated.get("final_status"):
+            evaluated["final_status"] = pipe_out["final_status"]
         completed_results.append(evaluated)
         done_ids.add(row["id"])
 
