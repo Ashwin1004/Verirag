@@ -53,9 +53,15 @@ def retrieve_baseline_chunks(
     ns = namespace or cfg.PINECONE_NAMESPACE
 
     query_vec = embed_query(question, model_name=cfg.EMBEDDING_MODEL)
-    if is_stub_mode(cfg) or not cfg.PINECONE_API_KEY.strip():
-        if is_stub_mode(cfg):
-            return stub_pinecone_chunks(question, top_k=k)
+    if is_stub_mode(cfg):
+        from backend.app.retrieval.bm25 import default_bm25_paths, search_bm25
+
+        c_path, b_path = default_bm25_paths(cfg)
+        if b_path.exists() and c_path.exists():
+            bm25_hits = search_bm25(question, top_k=k, bm25_path=b_path, chunks_path=c_path, settings=cfg)
+            if bm25_hits:
+                return bm25_hits
+        return stub_pinecone_chunks(question, top_k=k)
     pc = Pinecone(api_key=cfg.PINECONE_API_KEY)
     index = pc.Index(cfg.PINECONE_INDEX)
     resp = index.query(

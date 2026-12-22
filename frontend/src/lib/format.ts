@@ -9,6 +9,7 @@ export type InlineRun =
   | { kind: "citation"; n: number; citation?: Citation };
 
 export type AnswerBlock =
+  | { kind: "heading"; level: number; runs: InlineRun[] }
   | { kind: "paragraph"; runs: InlineRun[] }
   | { kind: "list"; ordered: boolean; items: InlineRun[][] };
 
@@ -46,12 +47,13 @@ function parseInlineFormatting(text: string, citations: Citation[]): InlineRun[]
   return runs;
 }
 
+const HEADING_RE = /^\s*(#{1,4})\s+(.+)$/;
 const BULLET_LINE_RE = /^\s*[-*]\s+(.+)$/;
 const ORDERED_LINE_RE = /^\s*\d+[.)]\s+(.+)$/;
 
 /**
- * Safely parse plain-text / lightweight markdown answers into structured paragraphs and lists
- * with inline bold, code, and clickable `[n]` citation chips (zero HTML injection).
+ * Parse plain-text / lightweight markdown answers into clean JSX headings, paragraphs,
+ * lists, bold/italic/code runs, and `[n]` citation chips (zero HTML injection).
  */
 export function parseAnswerBlocks(answer: string, citations: Citation[]): AnswerBlock[] {
   if (!answer.trim()) return [];
@@ -88,10 +90,20 @@ export function parseAnswerBlocks(answer: string, citations: Citation[]): Answer
       flushList();
       continue;
     }
+
+    const headingMatch = line.match(HEADING_RE);
     const bulletMatch = line.match(BULLET_LINE_RE);
     const orderedMatch = line.match(ORDERED_LINE_RE);
 
-    if (bulletMatch) {
+    if (headingMatch) {
+      flushParagraph();
+      flushList();
+      blocks.push({
+        kind: "heading",
+        level: headingMatch[1].length,
+        runs: parseInlineFormatting(headingMatch[2].trim(), citations),
+      });
+    } else if (bulletMatch) {
       flushParagraph();
       if (listItems.length > 0 && listOrdered) flushList();
       listOrdered = false;

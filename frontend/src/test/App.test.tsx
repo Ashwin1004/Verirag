@@ -5,6 +5,7 @@ import App from "../App";
 describe("App component", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    Element.prototype.scrollIntoView = vi.fn();
   });
 
   it("tracks 500-char counter, loads recorded examples, and renders answer chips", async () => {
@@ -57,7 +58,7 @@ describe("App component", () => {
     render(<App />);
     const input = screen.getByLabelText("Ask a question");
     fireEvent.change(input, { target: { value: "Hello" } });
-    expect(screen.getByText("5 / 500 chars")).toBeInTheDocument();
+    expect(screen.getByText("5 / 500")).toBeInTheDocument();
 
     const btn = await screen.findByText(/What is ML-KEM\?/i);
     fireEvent.click(btn);
@@ -65,7 +66,7 @@ describe("App component", () => {
     await waitFor(() => {
       expect(screen.getByText(/ML-KEM is specified in FIPS 203/)).toBeInTheDocument();
       expect(screen.getByText("Recorded run")).toBeInTheDocument();
-      expect(screen.getByText("answered_docs")).toBeInTheDocument();
+      expect(screen.getByText("Grounded in docs")).toBeInTheDocument();
     });
   });
 

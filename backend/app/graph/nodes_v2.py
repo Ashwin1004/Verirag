@@ -25,6 +25,7 @@ from backend.app.graph.nodes import (
     _append_trace,
     _build_citations_from_indices,
     _log_grader_call,
+    direct_answer_node,
     generate_node,
     grade_node,
     guardrail_node,
@@ -32,13 +33,19 @@ from backend.app.graph.nodes import (
 )
 from backend.app.graph.prompts_v2 import (
     DEFAULT_TEXTBOOK_KB_DESC,
+    DIRECT_V2_SYSTEM_PROMPT,
     FAITHFULNESS_V2_SYSTEM_PROMPT,
     GENERATE_V2_SYSTEM_PROMPT,
     GRADER_V2_SYSTEM_PROMPT,
     ROUTER_V2_SYSTEM_PROMPT,
 )
 from backend.app.graph.state import AgentState
-from backend.app.llm import QuotaExhausted, canonical_model_name, complete_structured
+from backend.app.llm import (
+    QuotaExhausted,
+    canonical_model_name,
+    complete_structured,
+    complete_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -584,3 +591,49 @@ def sanitize_and_confidence_node(
 
     updates["trace"] = trace_list
     return updates
+
+
+def direct_answer_v2_node(
+    state: AgentState,
+    *,
+    v2_prompts_active: bool = True,
+    settings: Settings | None = None,
+    use_cache: bool = True,
+) -> dict[str, Any]:
+    """Answer greetings and casual queries conversationally in `agentic_v2`."""
+    if not v2_prompts_active:
+        return direct_answer_node(state, settings=settings, use_cache=use_cache)
+
+    t0 = time.perf_counter()
+    cfg = settings or get_settings()
+    res = complete_text(
+        [
+            {"role": "system", "content": DIRECT_V2_SYSTEM_PROMPT},
+            {"role": "user", "content": f"Question: {state['question']}"},
+        ],
+        role="generator",
+        temperature=0.0,
+        use_cache=use_cache,
+        settings=cfg,
+    )
+    usage = _accumulate_usage(
+        state, "generator", res.prompt_tokens, res.completion_tokens, res.reasoning_tokens
+    )
+    return {
+        "answer": res.content,
+        "citations": [],
+        "source_type": "direct",
+        "final_status": "answered_direct",
+        **usage,
+        "trace": _append_trace(
+            state,
+            {
+                "node": "direct_answer",
+                "decision": "answered_direct",
+                "detail": "Conversational reply without retrieval",
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "tokens": res.prompt_tokens + res.completion_tokens,
+                "model": res.model,
+            },
+        ),
+    }

@@ -10,13 +10,13 @@ from langgraph.graph import END, START, StateGraph
 from backend.app.config import Settings, get_settings
 from backend.app.graph.builder import _initial_state
 from backend.app.graph.nodes import (
-    direct_answer_node,
     fallback_refuse_node,
     retrieve_node,
     rewrite_node,
     web_search_node,
 )
 from backend.app.graph.nodes_v2 import (
+    direct_answer_v2_node,
     faithfulness_node,
     generate_v2_node,
     grade_v2_node,
@@ -78,7 +78,10 @@ def build_agent_v2_graph(
         "generate",
         lambda s: generate_v2_node(s, v2_prompts_active=v2_prompts_active, settings=cfg, use_cache=use_cache),
     )
-    graph.add_node("direct_answer", lambda s: direct_answer_node(s, settings=cfg, use_cache=use_cache))
+    graph.add_node(
+        "direct_answer",
+        lambda s: direct_answer_v2_node(s, v2_prompts_active=v2_prompts_active, settings=cfg, use_cache=use_cache),
+    )
     graph.add_node("fallback_refuse", fallback_refuse_node)
     graph.add_node(
         "faithfulness",
