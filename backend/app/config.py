@@ -115,6 +115,18 @@ class Settings(BaseSettings):
     FAITHFULNESS_ENABLED: bool = True
     CONFIDENCE_ENABLED: bool = True
 
+    # Phase 7+ FastAPI & demo guardrails
+    API_MAX_INPUT_CHARS: int = 500
+    API_RATE_LIMIT_RPM: int = 10
+    TRUST_PROXY: bool = False
+    DEMO_DAILY_QUESTION_CAP: int = 50
+    SNIPPET_MAX_WORDS: int = 25
+    CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
+    API_MAX_CONCURRENT_REQUESTS: int = 8
+    LLM_STUB: bool = False
+    LANGFUSE_ENABLED: bool = True
+    EXAMPLES_PATH: Path = ROOT_DIR / "backend" / "app" / "examples.json"
+
     # Local paths
     CACHE_DIR: Path = ROOT_DIR / ".diskcache"
     DATA_DIR: Path = ROOT_DIR / "data"
