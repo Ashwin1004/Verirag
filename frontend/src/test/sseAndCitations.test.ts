@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { isSafeHttpUrl, splitTextWithCitations } from "../lib/citations";
+import { parseAnswerBlocks } from "../lib/format";
 import { parseSseChunks } from "../lib/sse";
 
 describe("parseSseChunks", () => {
@@ -18,7 +19,7 @@ describe("parseSseChunks", () => {
   });
 });
 
-describe("splitTextWithCitations & URL safety", () => {
+describe("splitTextWithCitations, AnswerBlock formatting & URL safety", () => {
   it("turns valid [n] references into citation chips and leaves out-of-range markers as text", () => {
     const segments = splitTextWithCitations("Entropy [1] differs from [9].", [
       { n: 1, chapter: "Ch 1" },
@@ -30,6 +31,16 @@ describe("splitTextWithCitations & URL safety", () => {
       { kind: "text", value: "[9]" },
       { kind: "text", value: "." },
     ]);
+  });
+
+  it("parses paragraphs, bullet lists, and bold inline runs safely", () => {
+    const blocks = parseAnswerBlocks(
+      "**Summary**\n\n- First point [1]\n- Second point",
+      [{ n: 1, chapter: "Ch 1" }],
+    );
+    expect(blocks).toHaveLength(2);
+    expect(blocks[0].kind).toBe("paragraph");
+    expect(blocks[1].kind).toBe("list");
   });
 
   it("blocks javascript: and non-http schemes", () => {

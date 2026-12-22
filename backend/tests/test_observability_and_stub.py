@@ -31,6 +31,12 @@ def test_llm_stub_end_to_end_agent_v2_runs_without_api_calls(tmp_path: Path):
     assert "[1]" in res["answer"]
     assert res["confidence"] in ("high", "medium", "low")
 
+    with patch("backend.app.retrieval.embeddings._embed_query_cached", return_value=tuple([0.1] * 384)):
+        hi_res = run_agent_v2("hii", settings=cfg, use_cache=False)
+    assert hi_res["final_status"] == "answered_direct"
+    assert hi_res["citations"] == []
+    assert "VeriRAG" in hi_res["answer"]
+
 
 def test_query_embedding_lru_cache_hits():
     clear_query_embedding_cache()
