@@ -546,10 +546,10 @@ def run_review(
 
             if cmd == "e":
                 snapshot = dict(row)
-                new_q = input_fn(f"New question (Enter to keep): ").strip()
+                new_q = input_fn("New question (Enter to keep): ").strip()
                 if new_q:
                     row["question"] = new_q
-                new_a = input_fn(f"New reference_answer (Enter to keep): ").strip()
+                new_a = input_fn("New reference_answer (Enter to keep): ").strip()
                 if new_a:
                     row["reference_answer"] = new_a
                 while True:

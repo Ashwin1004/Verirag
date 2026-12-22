@@ -48,6 +48,7 @@ def _make_cfg(tmp_path: Path, **overrides: Any) -> Settings:
         "API_RATE_LIMIT_RPM": 10,
         "DEMO_DAILY_QUESTION_CAP": 50,
         "SNIPPET_MAX_WORDS": 25,
+        "LANGFUSE_ENABLED": False,
     }
     defaults.update(overrides)
     return Settings(**defaults)

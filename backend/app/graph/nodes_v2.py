@@ -24,8 +24,8 @@ from backend.app.graph.nodes import (
     _append_trace,
     _build_citations_from_indices,
     _log_grader_call,
-    grade_node,
     generate_node,
+    grade_node,
     guardrail_node,
     router_node,
 )

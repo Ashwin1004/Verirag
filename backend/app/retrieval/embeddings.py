@@ -16,6 +16,19 @@ def _get_embedder(model_name: str) -> TextEmbedding:
     return TextEmbedding(model_name=model_name)
 
 
+@lru_cache(maxsize=512)
+def _embed_query_cached(query: str, model_name: str) -> tuple[float, ...]:
+    """Compute and LRU-cache L2-normalized query embedding tuple."""
+    embedder = _get_embedder(model_name)
+    vectors = list(embedder.query_embed(query))
+    return tuple(_l2_normalize(vectors[0]))
+
+
+def clear_query_embedding_cache() -> None:
+    """Clear the in-memory query embedding LRU cache (useful for tests)."""
+    _embed_query_cached.cache_clear()
+
+
 def get_embedding_dimension(model_name: str | None = None) -> int:
     """Return the vector dimension for the configured embedding model."""
     name = model_name or get_settings().EMBEDDING_MODEL
@@ -48,9 +61,7 @@ def embed_documents(
 
 
 def embed_query(query: str, model_name: str | None = None) -> list[float]:
-    """Embed a search query with fastembed's query embedder (BGE query prefix)."""
+    """Embed a search query with fastembed's query embedder (LRU-cached)."""
     settings = get_settings()
     name = model_name or settings.EMBEDDING_MODEL
-    embedder = _get_embedder(name)
-    vectors = list(embedder.query_embed(query))
-    return _l2_normalize(vectors[0])
+    return list(_embed_query_cached(query, name))

@@ -15,6 +15,7 @@ import diskcache
 
 from backend.app.config import Settings, get_settings
 from backend.app.llm import RateLimiter
+from backend.app.stub import is_stub_mode
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +120,12 @@ def rerank_chunks(
     k = top_n or cfg.TOP_K_RERANK
     if not candidates:
         return [], {"reranked": False, "cache_hit": False, "provider": cfg.RERANKER_PROVIDER}
+    if is_stub_mode(cfg) and client is None:
+        return [dict(c) for c in candidates[:k]], {
+            "reranked": False,
+            "cache_hit": False,
+            "provider": "stub",
+        }
 
     model = cfg.COHERE_RERANK_MODEL
     chunk_ids = [str(c.get("chunk_id") or "") for c in candidates]

@@ -12,6 +12,7 @@ from typing import Any
 from rank_bm25 import BM25Okapi
 
 from backend.app.config import Settings, get_settings
+from backend.app.stub import is_stub_mode, stub_pinecone_chunks
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.IGNORECASE)
 _BM25_LOCK = threading.Lock()
@@ -138,11 +139,16 @@ def search_bm25(
     if not q_tokens or top_k <= 0:
         return []
 
-    bm25, chunks = load_bm25_index(
-        bm25_path=bm25_path,
-        chunks_path=chunks_path,
-        settings=settings,
-    )
+    try:
+        bm25, chunks = load_bm25_index(
+            bm25_path=bm25_path,
+            chunks_path=chunks_path,
+            settings=settings,
+        )
+    except FileNotFoundError:
+        if is_stub_mode(settings):
+            return stub_pinecone_chunks(query, top_k=min(5, top_k))
+        raise
     scores = bm25.get_scores(q_tokens)
     ranked_indices = sorted(range(len(chunks)), key=lambda i: float(scores[i]), reverse=True)
 

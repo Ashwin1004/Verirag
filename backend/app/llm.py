@@ -32,6 +32,8 @@ from backend.app.config import (
     get_settings,
     parse_model_spec,
 )
+from backend.app.observability import record_generation_event
+from backend.app.stub import is_stub_mode, stub_structured_completion, stub_text_completion
 
 logger = logging.getLogger(__name__)
 
@@ -896,6 +898,18 @@ def complete_text(
     provider, model_id = parse_model_spec(resolved_model)
     canonical = f"{provider}:{model_id}"
 
+    if is_stub_mode(cfg) and client is None:
+        content, p_tok, c_tok, elapsed = stub_text_completion(canonical, messages)
+        return LLMResult(
+            content=content,
+            model=f"stub:{canonical}",
+            latency_s=elapsed,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            reasoning_tokens=0,
+            cache_hit=False,
+        )
+
     params = {
         "temperature": temperature,
         "max_completion_tokens": resolved_max,
@@ -941,6 +955,19 @@ def complete_text(
             "reasoning_tokens": r_tok,
         }
 
+    record_generation_event(
+        role=role,
+        model=canonical,
+        messages=messages,
+        output_preview=content,
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        reasoning_tokens=r_tok,
+        latency_s=round(elapsed, 4),
+        cache_hit=False,
+        settings=cfg,
+    )
+
     return LLMResult(
         content=content,
         model=canonical,
@@ -974,6 +1001,19 @@ def complete_structured(
     )
     provider, model_id = parse_model_spec(resolved_model)
     canonical = f"{provider}:{model_id}"
+
+    if is_stub_mode(cfg) and client is None:
+        parsed, raw_text, p_tok, c_tok, elapsed = stub_structured_completion(response_model, messages)
+        return StructuredLLMResult(
+            parsed=parsed,
+            raw_content=raw_text,
+            model=f"stub:{canonical}",
+            latency_s=elapsed,
+            prompt_tokens=p_tok,
+            completion_tokens=c_tok,
+            reasoning_tokens=0,
+            cache_hit=False,
+        )
 
     schema = response_model.model_json_schema()
     params = {
@@ -1074,6 +1114,19 @@ def complete_structured(
             "completion_tokens": c_tok,
             "reasoning_tokens": r_tok,
         }
+
+    record_generation_event(
+        role=role,
+        model=canonical,
+        messages=messages,
+        output_preview=raw_text,
+        prompt_tokens=p_tok,
+        completion_tokens=c_tok,
+        reasoning_tokens=r_tok,
+        latency_s=round(elapsed, 4),
+        cache_hit=False,
+        settings=cfg,
+    )
 
     return StructuredLLMResult(
         parsed=parsed,

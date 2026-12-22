@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from backend.app.graph.prompts import DEFAULT_TEXTBOOK_KB_DESC
+from backend.app.graph.prompts import DEFAULT_TEXTBOOK_KB_DESC as DEFAULT_TEXTBOOK_KB_DESC
 
 ROUTER_V2_SYSTEM_PROMPT = (
     "You are a query router for VeriRAG. Classify the user's question into one of three routes:\n"

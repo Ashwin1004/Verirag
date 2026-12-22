@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 from backend.app.config import Settings, get_role_models_map, get_settings
 from backend.app.graph.builder_v2 import run_agent_v2, stream_agent_v2
 from backend.app.llm import QuotaExhausted
+from backend.app.observability import flush_observability, observe_span
 from backend.app.retrieval.retrieve import resolve_namespace_and_bm25
 
 logger = logging.getLogger(__name__)
@@ -268,6 +269,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         yield
+        flush_observability()
 
     app = FastAPI(title="VeriRAG API", version="0.1.0", lifespan=lifespan)
 
@@ -415,10 +417,15 @@ def create_app(
 
     @app.post("/api/ask/sync", response_model=AskResponse)
     async def ask_sync(request: Request, body: AskRequest) -> JSONResponse | dict[str, Any]:
-        _enforce_limits_and_validate(request, body)
+        q_hash = _enforce_limits_and_validate(request, body)
         try:
             async with concurrency_sem:
-                state = await anyio.to_thread.run_sync(lambda: runner(body.question, settings=cfg))
+                with observe_span(
+                    "api.ask.sync",
+                    metadata={"question_hash": q_hash, "kb": cfg.KNOWLEDGE_BASE},
+                    settings=cfg,
+                ):
+                    state = await anyio.to_thread.run_sync(lambda: runner(body.question, settings=cfg))
         except QuotaExhausted as exc:
             wait_s = max(1, int(math.ceil(exc.wait_seconds or 3600)))
             return JSONResponse(

@@ -11,6 +11,7 @@ from pinecone import Pinecone
 from backend.app.config import Settings, get_settings
 from backend.app.llm import complete_text
 from backend.app.retrieval.embeddings import embed_query
+from backend.app.stub import is_stub_mode, stub_pinecone_chunks
 
 _CITATION_GROUP_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
@@ -52,6 +53,9 @@ def retrieve_baseline_chunks(
     ns = namespace or cfg.PINECONE_NAMESPACE
 
     query_vec = embed_query(question, model_name=cfg.EMBEDDING_MODEL)
+    if is_stub_mode(cfg) or not cfg.PINECONE_API_KEY.strip():
+        if is_stub_mode(cfg):
+            return stub_pinecone_chunks(question, top_k=k)
     pc = Pinecone(api_key=cfg.PINECONE_API_KEY)
     index = pc.Index(cfg.PINECONE_INDEX)
     resp = index.query(

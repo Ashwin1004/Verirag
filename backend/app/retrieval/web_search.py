@@ -13,6 +13,7 @@ import diskcache
 from tavily import TavilyClient
 
 from backend.app.config import Settings, get_settings
+from backend.app.stub import is_stub_mode, stub_web_chunks
 
 _LOCK = threading.Lock()
 _CACHES: dict[Path, diskcache.Cache] = {}
@@ -79,6 +80,9 @@ def search_web(
 
     if use_cache and key in cache_store:
         return [dict(item) for item in cache_store[key]], True
+
+    if is_stub_mode(cfg) and client is None:
+        return stub_web_chunks(query, max_results=min(3, max_results)), False
 
     if not cfg.TAVILY_API_KEY.strip() and client is None:
         raise RuntimeError("TAVILY_API_KEY is missing in .env")
